@@ -88,7 +88,14 @@ def test_full_end_to_end_pipeline():
     assert "savage" in event_types or "maniac" in event_types
     assert "victory" in event_types
     assert len(timeline) >= 3
-    assert timeline[0]["slot"] == "teaser"
+    assert timeline[0]["slot"] in ("hook", "teaser")
+    hook_clips = [c for c in timeline if c["slot"] == "hook"]
+    if hook_clips:
+        assert all(c["event_type"] not in ("victory", "defeat", "scoreboard") for c in hook_clips)
+        assert all(not c["zoom"] and not c["flash"] and not c["shake"] for c in hook_clips)
+    from app.timeline import find_main_overlaps
+    assert find_main_overlaps(timeline) == []
+    assert next(c for c in qc["checks"] if c["id"] == "duplicates")["status"] == "pass"
     assert qc["overall_score"] >= 60
 
     # Test 16:9 export (honest source res/fps)

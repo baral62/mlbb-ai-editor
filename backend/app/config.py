@@ -21,7 +21,7 @@ for _d in (DATA_DIR, UPLOAD_DIR, EXPORT_DIR, THUMB_DIR, SFX_DIR, CHUNK_DIR, BGM_
 
 SUPPORTED_EXTENSIONS = {".mp4", ".mov", ".mkv"}
 SUPPORTED_BGM_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".aac"}
-MAX_UPLOAD_BYTES = int(os.environ.get("MLBB_MAX_UPLOAD_MB", "1500")) * 1024 * 1024  # 1.5 GB default
+MAX_UPLOAD_BYTES = int(os.environ.get("MLBB_MAX_UPLOAD_MB", "2048")) * 1024 * 1024  # 2 GB default
 CHUNK_DURATION_SECONDS = int(os.environ.get("MLBB_CHUNK_SECONDS", "120"))  # 2-minute chunks for long recordings
 ANALYSIS_SAMPLE_FPS = float(os.environ.get("MLBB_SAMPLE_FPS", "1.0"))  # 1 FPS default for CPU efficiency
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"

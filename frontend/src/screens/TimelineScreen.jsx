@@ -5,6 +5,7 @@ import {
 import { formatTime } from '../api';
 
 const SLOT_LABELS = {
+  hook: 'Opening Hook',
   teaser: 'Teaser',
   intro: 'Intro',
   early: 'Early',

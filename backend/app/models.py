@@ -70,15 +70,17 @@ class EditSettings(BaseModel):
     mode: str = "automatic"  # automatic | review | manual
     profile: str = "auto"  # auto | franco | wanwan | assassin | marksman | tank
     enable_teaser: bool = True
+    hook_enabled: bool = True
+    hook_duration_seconds: float = Field(default=15.0, ge=10.0, le=20.0)
     enable_intro: bool = True
     enable_outro: bool = True
-    enable_zoom: bool = True
-    enable_slow_mo: bool = True
-    enable_replay: bool = True
-    enable_freeze_frame: bool = True
-    enable_shake_flash: bool = True
-    enable_overlays: bool = True
-    enable_sfx: bool = True
+    enable_zoom: bool = False
+    enable_slow_mo: bool = False
+    enable_replay: bool = False
+    enable_freeze_frame: bool = False
+    enable_shake_flash: bool = False
+    enable_overlays: bool = False
+    enable_sfx: bool = False
     keep_original_audio: bool = True
     original_audio_volume: float = Field(default=1.0, ge=0.0, le=1.5)
     sfx_volume: float = Field(default=0.75, ge=0.0, le=1.5)

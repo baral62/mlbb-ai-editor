@@ -124,15 +124,37 @@ export default function SettingsScreen({ video, settings, profiles, bgmFiles, ca
           </div>
 
           <div className="surface">
-            <h2 style={{ marginBottom: 8 }}>Storytelling & Visual Effects</h2>
-            <SwitchRow id="sw-teaser" label="Opening Teaser" desc="Lead with the highest-excitement play" checked={draft.enable_teaser ?? true} onChange={(v) => set('enable_teaser', v)} />
+            <h2 style={{ marginBottom: 8 }}>AngryWanwan Hook & Storytelling</h2>
+            <SwitchRow
+              id="sw-hook"
+              label="Opening Gameplay Hook (10–20s)"
+              desc="3–6 best non-spoiler moments at the start, original audio preserved, no random FX"
+              checked={draft.hook_enabled ?? draft.enable_teaser ?? true}
+              onChange={(v) => { set('hook_enabled', v); set('enable_teaser', v); }}
+            />
+            {(draft.hook_enabled ?? draft.enable_teaser ?? true) && (
+              <div style={{ padding: '8px 0 12px', borderBottom: '1px solid var(--line-subtle)' }}>
+                <label className="field-label" htmlFor="hook-dur-slider">
+                  Hook Duration: <span className="mono">{Number(draft.hook_duration_seconds ?? 15).toFixed(0)}s</span>
+                </label>
+                <input
+                  id="hook-dur-slider"
+                  type="range"
+                  min="10"
+                  max="20"
+                  step="1"
+                  value={draft.hook_duration_seconds ?? 15}
+                  onChange={(e) => set('hook_duration_seconds', Number(e.target.value))}
+                />
+              </div>
+            )}
             <SwitchRow id="sw-intro" label="Match Intro & Outro" desc="Short opener and closing cards" checked={draft.enable_intro ?? true} onChange={(v) => { set('enable_intro', v); set('enable_outro', v); }} />
-            <SwitchRow id="sw-zoom" label="Smooth Zoom In/Out" checked={draft.enable_zoom ?? true} onChange={(v) => set('enable_zoom', v)} />
-            <SwitchRow id="sw-slow" label="Slow Motion Peaks" desc="Applied on Savage, Maniac, Hook Kills & Outplays" checked={draft.enable_slow_mo ?? true} onChange={(v) => set('enable_slow_mo', v)} />
-            <SwitchRow id="sw-replay" label="Instant Replay" desc="Slow-mo replay after best hook / Savage / outplay" checked={draft.enable_replay ?? true} onChange={(v) => set('enable_replay', v)} />
-            <SwitchRow id="sw-freeze" label="Freeze Frame" desc="Brief dramatic hold on key finishes" checked={draft.enable_freeze_frame ?? true} onChange={(v) => set('enable_freeze_frame', v)} />
-            <SwitchRow id="sw-flash" label="Shake & Flash Transitions" checked={draft.enable_shake_flash ?? true} onChange={(v) => set('enable_shake_flash', v)} />
-            <SwitchRow id="sw-overlays" label="Event Title Overlays" checked={draft.enable_overlays ?? true} onChange={(v) => set('enable_overlays', v)} />
+            <SwitchRow id="sw-zoom" label="Smooth Zoom In/Out (Optional)" checked={draft.enable_zoom ?? false} onChange={(v) => set('enable_zoom', v)} />
+            <SwitchRow id="sw-slow" label="Slow Motion Peaks (Optional)" desc="Applied on Savage, Maniac, Hook Kills & Outplays" checked={draft.enable_slow_mo ?? false} onChange={(v) => set('enable_slow_mo', v)} />
+            <SwitchRow id="sw-replay" label="Instant Replay (Optional)" desc="Slow-mo replay after best hook / Savage / outplay" checked={draft.enable_replay ?? false} onChange={(v) => set('enable_replay', v)} />
+            <SwitchRow id="sw-freeze" label="Freeze Frame (Optional)" desc="Brief dramatic hold on key finishes" checked={draft.enable_freeze_frame ?? false} onChange={(v) => set('enable_freeze_frame', v)} />
+            <SwitchRow id="sw-flash" label="Shake & Flash Transitions (Optional)" checked={draft.enable_shake_flash ?? false} onChange={(v) => set('enable_shake_flash', v)} />
+            <SwitchRow id="sw-overlays" label="Event Title Overlays (Optional)" checked={draft.enable_overlays ?? false} onChange={(v) => set('enable_overlays', v)} />
             <SwitchRow id="sw-guard" label="Already-Edited Safeguard" desc="Prevents repeating heavy FX on videos that are already edited" checked={draft.respect_already_edited ?? true} onChange={(v) => set('respect_already_edited', v)} />
 
             <div className="grid-2" style={{ marginTop: 14 }}>
@@ -150,7 +172,7 @@ export default function SettingsScreen({ video, settings, profiles, bgmFiles, ca
           <div className="surface stack-md">
             <h2>Audio & Optional Background Music</h2>
             <SwitchRow id="sw-orig-audio" label="Keep Original Gameplay Audio" checked={draft.keep_original_audio ?? true} onChange={(v) => set('keep_original_audio', v)} />
-            <SwitchRow id="sw-sfx" label="Procedural Sound Effects" desc="Whoosh, hook clang, bass drop, replay chime" checked={draft.enable_sfx ?? true} onChange={(v) => set('enable_sfx', v)} />
+            <SwitchRow id="sw-sfx" label="Procedural Sound Effects (Optional)" desc="Whoosh, hook clang, bass drop, replay chime" checked={draft.enable_sfx ?? false} onChange={(v) => set('enable_sfx', v)} />
 
             <div className="grid-3">
               <div>

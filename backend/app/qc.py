@@ -47,20 +47,21 @@ def run_quality_control(
         "detail": "All clip timestamps are within source bounds." if not bad_ts else f"Invalid range on: {', '.join(bad_ts[:3])}",
     })
 
-    # 3. Duplicate clips (excluding intentional teaser & outro/intro)
-    body = [c for c in enabled if c["slot"] not in ("teaser", "intro", "outro")]
+    # 3. Duplicate clips (excluding intentional opening hook/teaser; intro & outro are checked)
+    body = [c for c in enabled if c["slot"] not in ("hook", "teaser", "intro", "outro")]
+    main = [c for c in enabled if c["slot"] not in ("hook", "teaser")]
     dupes = 0
-    for i in range(len(body)):
-        for j in range(i + 1, len(body)):
-            a, b = body[i], body[j]
+    for i in range(len(main)):
+        for j in range(i + 1, len(main)):
+            a, b = main[i], main[j]
             overlap = min(a["source_end"], b["source_end"]) - max(a["source_start"], b["source_start"])
-            if overlap > 1.0:
+            if overlap > 0.1:
                 dupes += 1
     checks.append({
         "id": "duplicates",
         "name": "Duplicate / overlapping clips",
         "status": "pass" if dupes == 0 else "warn",
-        "detail": "No overlapping duplicate body clips found." if dupes == 0 else f"{dupes} overlapping pair(s) detected.",
+        "detail": "No overlapping duplicate main-timeline clips found." if dupes == 0 else f"{dupes} overlapping pair(s) detected.",
     })
     if dupes > 0:
         warnings.append(f"Trim {dupes} overlapping clip pair(s) in the Timeline editor.")
