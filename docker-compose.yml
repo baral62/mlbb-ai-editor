@@ -1,0 +1,15 @@
+services:
+  mlbb-ai-editor:
+    build: .
+    container_name: mlbb-ai-editor
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - PORT=8000
+      - MLBB_DATA_DIR=/app/data
+      - MLBB_MAX_UPLOAD_MB=1500
+      - MLBB_CHUNK_SECONDS=120
+      - MLBB_SAMPLE_FPS=1.0
+    restart: unless-stopped
