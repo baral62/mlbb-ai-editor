@@ -176,3 +176,31 @@ def test_selective_correction_preserves_unrelated_clips_and_complete_fights():
     rest = apply_selective_correction(rem["clips"], "c2", "restore", "", [], 150.0)
     assert next(c for c in rest["clips"] if c["id"] == "c2")["enabled"] is True
     assert find_main_overlaps(rest["clips"]) == []
+
+
+def test_pass2_per_window_progress_and_checkpoint_resume():
+    import json
+    from app.analyzer import analyze_video_full, checkpoint_path_for_video
+
+    real_clip = ROOT.parent / "data" / "uploads" / "550a1d51fb.mp4"
+    if not real_clip.exists():
+        real_clip = ROOT.parent / "data" / "samples" / "sample_franco_gameplay.mp4"
+    assert real_clip.exists()
+
+    vid = "test_ckpt_resume"
+    ckpt = checkpoint_path_for_video(vid)
+    # Seed a Pass 1 checkpoint with 2 suspected windows so Pass 1 is skipped and Pass 2 runs directly
+    samples = [
+        {"t": float(t), "combat_intensity": 0.55 if t in (3, 4, 11, 12) else 0.05, "banner_active": False, "events": []}
+        for t in range(0, 16)
+    ]
+    ckpt.write_text(
+        json.dumps({"file_size_bytes": real_clip.stat().st_size, "samples": samples}),
+        encoding="utf-8",
+    )
+
+    stages = []
+    res = analyze_video_full(vid, real_clip, {}, progress_cb=lambda pct, st, msg: stages.append((pct, st, msg)))
+    assert res["summary"]["resumed_from_checkpoint"] is True
+    assert any("Pass 2 window" in st for _, st, _ in stages), f"Missing per-window Pass 2 updates: {stages}"
+    assert not ckpt.exists()  # cleaned up after completion

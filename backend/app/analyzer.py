@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -18,6 +21,8 @@ from .wanwan_knowledge import (
     WANWAN_KNOWLEDGE,
 )
 
+logger = logging.getLogger("mlbb.analyzer")
+
 ProgressCallback = Callable[[int, str, str], None]
 
 # Thresholds tuned to include active enemy hero fights while excluding roaming and ordinary minion farming
@@ -28,10 +33,16 @@ OBJECTIVE_PARTICIPATION_THRESHOLD = 0.26
 # Targeted high-FPS resampling ONLY for suspected fights and notification windows (3-5 FPS)
 RESAMPLE_FPS = 4.0
 RESAMPLE_PAD_SEC = 2.0
+PASS2_WINDOW_TIMEOUT_SEC = float(os.environ.get("MLBB_PASS2_WINDOW_TIMEOUT_SEC", "20.0"))
+PASS2_TOTAL_TIMEOUT_SEC = float(os.environ.get("MLBB_PASS2_TIMEOUT_SEC", "180.0"))
 
 
 def cache_path_for_video(video_id: str) -> Path:
     return CHUNK_DIR / f"{video_id}_samples.json"
+
+
+def checkpoint_path_for_video(video_id: str) -> Path:
+    return CHUNK_DIR / f"{video_id}_pass1_ckpt.json"
 
 
 def load_cached_samples(video_id: str) -> List[Dict[str, Any]]:
@@ -290,103 +301,194 @@ def analyze_video_full(
     final_kda: Optional[Tuple[int, int, int]] = None
     resampled_ranges: List[Tuple[float, float]] = []
     resampled_frames = 0
+    pass2_timed_out = False
+    pass2_warnings: List[str] = []
+    resumed_from_checkpoint = False
+    src_size = video_path.stat().st_size if video_path.exists() else 0
+    src_fps = float(metadata.get("fps") or 30.0)
+    if src_fps <= 0:
+        src_fps = 30.0
+
+    # Check if a Pass 1 checkpoint exists from an interrupted run (resume directly at Pass 2)
+    ckpt_path = checkpoint_path_for_video(video_id)
+    if ckpt_path.exists():
+        try:
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if ckpt.get("file_size_bytes") == src_size and ckpt.get("samples"):
+                samples = ckpt["samples"]
+                detected_outcome = ckpt.get("detected_outcome")
+                scoreboard_detected = bool(ckpt.get("scoreboard_detected", False))
+                final_kda = tuple(ckpt["final_kda"]) if ckpt.get("final_kda") else None
+                prev_kda = tuple(ckpt["prev_kda"]) if ckpt.get("prev_kda") else None
+                resumed_from_checkpoint = True
+                logger.info("Resumed video=%s from Pass 1 checkpoint (%d samples).", video_id, len(samples))
+                report(75, "Resuming at Pass 2", f"Loaded {len(samples)} cached Pass 1 samples; skipping Pass 1.")
+        except Exception as exc:
+            logger.warning("Ignoring corrupt Pass 1 checkpoint for %s: %s", video_id, exc)
 
     try:
-        # Pass 1: Base 1 FPS sequential chunked scan
-        for ci, (c_start, c_end) in enumerate(chunks):
-            pct = 10 + int((ci / max(1, total_chunks)) * 64)
-            report(pct, f"Pass 1 chunk {ci + 1}/{total_chunks}", f"Scanning {int(c_start)}s–{int(c_end)}s at 1 FPS...")
+        # Pass 1: Base 1 FPS sequential chunked scan (skipped if resumed from checkpoint)
+        if not resumed_from_checkpoint:
+            t_p1_start = time.monotonic()
+            for ci, (c_start, c_end) in enumerate(chunks):
+                pct = 10 + int((ci / max(1, total_chunks)) * 64)
+                report(pct, f"Pass 1 chunk {ci + 1}/{total_chunks}", f"Scanning {int(c_start)}s–{int(c_end)}s at 1 FPS...")
+                logger.info("Pass 1 video=%s chunk=%d/%d range=%.0fs-%.0fs", video_id, ci + 1, total_chunks, c_start, c_end)
 
-            t = float(c_start)
-            while t < c_end:
-                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-                ok, frame = cap.read()
-                if not ok or frame is None:
+                t = float(c_start)
+                while t < c_end:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        t += sample_step
+                        continue
+
+                    cv_m = compute_frame_metrics(prev_small, frame)
+                    prev_small = cv_m["small"]
+                    ocr_res = scan_banner_frame(frame, portrait_matcher=matcher)
+
+                    # Track top-right KDA counter across consecutive frames to cross-check kills & assists
+                    curr_kda = read_top_right_kda(frame)
+                    kda_kill_inc = False
+                    kda_assist_inc = False
+                    if curr_kda is not None and prev_kda is not None:
+                        if curr_kda[0] == prev_kda[0] + 1 and curr_kda[1] >= prev_kda[1]:
+                            kda_kill_inc = True
+                        if curr_kda[2] == prev_kda[2] + 1 and curr_kda[1] >= prev_kda[1]:
+                            kda_assist_inc = True
+                    if curr_kda is not None:
+                        prev_kda = curr_kda
+
+                    # Check Victory/Defeat/Scoreboard only in the final 15% of the video (saves CPU)
+                    if t >= duration * 0.85:
+                        out_res = scan_outcome_and_scoreboard(frame)
+                        if out_res["outcome"] and detected_outcome is None:
+                            detected_outcome = out_res["outcome"]
+                        if out_res["is_scoreboard"]:
+                            scoreboard_detected = True
+                        if out_res["final_kda"] is not None:
+                            final_kda = out_res["final_kda"]
+
+                    samples.append({
+                        "t": round(t, 2),
+                        "combat_intensity": cv_m["combat_intensity"],
+                        "motion_score": cv_m["motion_score"],
+                        "flash_score": cv_m["flash_score"],
+                        "banner_active": ocr_res["banner_active"],
+                        "events": ocr_res["events"],
+                        "kda": list(curr_kda) if curr_kda else None,
+                        "kda_kill_inc": kda_kill_inc,
+                        "kda_assist_inc": kda_assist_inc,
+                        "jump_dx": cv_m["jump_dx"],
+                        "jump_dy": cv_m["jump_dy"],
+                        "wanwan_cx": cv_m["wanwan_cx"],
+                        "wanwan_cy": cv_m["wanwan_cy"],
+                        "env_hist": cv_m["env_hist"],
+                    })
                     t += sample_step
-                    continue
 
-                cv_m = compute_frame_metrics(prev_small, frame)
-                prev_small = cv_m["small"]
-                ocr_res = scan_banner_frame(frame, portrait_matcher=matcher)
-
-                # Track top-right KDA counter across consecutive frames to cross-check kills & assists
-                curr_kda = read_top_right_kda(frame)
-                kda_kill_inc = False
-                kda_assist_inc = False
-                if curr_kda is not None and prev_kda is not None:
-                    if curr_kda[0] == prev_kda[0] + 1 and curr_kda[1] >= prev_kda[1]:
-                        kda_kill_inc = True
-                    if curr_kda[2] == prev_kda[2] + 1 and curr_kda[1] >= prev_kda[1]:
-                        kda_assist_inc = True
-                if curr_kda is not None:
-                    prev_kda = curr_kda
-
-                # Check Victory/Defeat/Scoreboard only in the final 15% of the video (saves CPU)
-                if t >= duration * 0.85:
-                    out_res = scan_outcome_and_scoreboard(frame)
-                    if out_res["outcome"] and detected_outcome is None:
-                        detected_outcome = out_res["outcome"]
-                    if out_res["is_scoreboard"]:
-                        scoreboard_detected = True
-                    if out_res["final_kda"] is not None:
-                        final_kda = out_res["final_kda"]
-
-                samples.append({
-                    "t": round(t, 2),
-                    "combat_intensity": cv_m["combat_intensity"],
-                    "motion_score": cv_m["motion_score"],
-                    "flash_score": cv_m["flash_score"],
-                    "banner_active": ocr_res["banner_active"],
-                    "events": ocr_res["events"],
-                    "kda": list(curr_kda) if curr_kda else None,
-                    "kda_kill_inc": kda_kill_inc,
-                    "kda_assist_inc": kda_assist_inc,
-                    "jump_dx": cv_m["jump_dx"],
-                    "jump_dy": cv_m["jump_dy"],
-                    "wanwan_cx": cv_m["wanwan_cx"],
-                    "wanwan_cy": cv_m["wanwan_cy"],
-                    "env_hist": cv_m["env_hist"],
-                })
-                t += sample_step
+            # Save Pass 1 checkpoint so an interruption during Pass 2 can resume directly here
+            try:
+                ckpt_path.write_text(
+                    json.dumps({
+                        "file_size_bytes": src_size,
+                        "samples": samples,
+                        "detected_outcome": detected_outcome,
+                        "scoreboard_detected": scoreboard_detected,
+                        "final_kda": list(final_kda) if final_kda else None,
+                        "prev_kda": list(prev_kda) if prev_kda else None,
+                    }),
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                logger.warning("Could not write Pass 1 checkpoint for %s: %s", video_id, exc)
+            logger.info("Pass 1 complete video=%s samples=%d elapsed=%.1fs", video_id, len(samples), time.monotonic() - t_p1_start)
 
         # Pass 2: Targeted 4 FPS native-resolution resampling ONLY for suspected fights/notifications
+        # Uses ONE seek per window + sequential forward cap.grab() stepping (avoids H.264 keyframe seek stalls)
         resampled_ranges = find_suspected_ranges(samples, duration, pad_sec=RESAMPLE_PAD_SEC)
         if resampled_ranges:
-            report(78, "Pass 2: Targeted 4 FPS verify", f"Refining {len(resampled_ranges)} suspected window(s) at {RESAMPLE_FPS:.0f} FPS...")
+            total_win = len(resampled_ranges)
+            t_p2_start = time.monotonic()
             existing_ts = {round(float(s["t"]), 2) for s in samples}
             hi_step = 1.0 / RESAMPLE_FPS
-            for rs, re_ in resampled_ranges:
-                t = rs
-                while t <= re_:
-                    rt = round(t, 2)
+            frame_stride = max(1, int(round(src_fps / RESAMPLE_FPS)))
+            logger.info(
+                "Pass 2 start video=%s windows=%d fps=%.1f stride=%d timeout=%.0fs",
+                video_id, total_win, RESAMPLE_FPS, frame_stride, PASS2_TOTAL_TIMEOUT_SEC,
+            )
+
+            for wi, (rs, re_) in enumerate(resampled_ranges):
+                p2_elapsed = time.monotonic() - t_p2_start
+                if p2_elapsed >= PASS2_TOTAL_TIMEOUT_SEC:
+                    pass2_timed_out = True
+                    msg = f"Pass 2 reached {PASS2_TOTAL_TIMEOUT_SEC:.0f}s budget at window {wi + 1}/{total_win}; continuing with {resampled_frames} refined frames."
+                    logger.warning("Pass 2 timeout video=%s: %s", video_id, msg)
+                    pass2_warnings.append(msg)
+                    break
+
+                pct = 78 + int(((wi + 1) / max(1, total_win)) * 11)  # 78% -> 89%
+                report(
+                    pct,
+                    f"Pass 2 window {wi + 1}/{total_win}",
+                    f"Verifying {rs:.1f}s–{re_:.1f}s ({resampled_frames} frames, {p2_elapsed:.0f}s elapsed)...",
+                )
+                logger.info("Pass 2 video=%s window=%d/%d range=%.2fs-%.2fs", video_id, wi + 1, total_win, rs, re_)
+
+                t_win_start = time.monotonic()
+                cap.set(cv2.CAP_PROP_POS_MSEC, rs * 1000.0)
+                cur_t = rs
+                while cur_t <= re_:
+                    if (time.monotonic() - t_win_start) >= PASS2_WINDOW_TIMEOUT_SEC:
+                        msg = f"Window {wi + 1} ({rs:.1f}s–{re_:.1f}s) exceeded {PASS2_WINDOW_TIMEOUT_SEC:.0f}s limit; moving to next window."
+                        logger.warning("Pass 2 window timeout video=%s: %s", video_id, msg)
+                        pass2_warnings.append(msg)
+                        break
+
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+                    rt = round(pos_ms / 1000.0, 2) if pos_ms > 0 else round(cur_t, 2)
+                    if rt > re_ + 0.05:
+                        break
+
                     if rt not in existing_ts:
-                        cap.set(cv2.CAP_PROP_POS_MSEC, rt * 1000.0)
-                        ok, frame = cap.read()
-                        if ok and frame is not None:
-                            ocr_res = scan_banner_frame(frame, portrait_matcher=matcher)
-                            samples.append({
-                                "t": rt,
-                                "combat_intensity": 0.0,
-                                "motion_score": 0.0,
-                                "flash_score": 0.0,
-                                "banner_active": ocr_res["banner_active"],
-                                "events": ocr_res["events"],
-                                "jump_dx": 0.0,
-                                "jump_dy": 0.0,
-                                "wanwan_cx": 0.5,
-                                "wanwan_cy": 0.5,
-                                "env_hist": [],
-                                "resampled": True,
-                            })
-                            existing_ts.add(rt)
-                            resampled_frames += 1
-                    t += hi_step
+                        ocr_res = scan_banner_frame(frame, portrait_matcher=matcher, fast_mode=True)
+                        samples.append({
+                            "t": rt,
+                            "combat_intensity": 0.0,
+                            "motion_score": 0.0,
+                            "flash_score": 0.0,
+                            "banner_active": ocr_res["banner_active"],
+                            "events": ocr_res["events"],
+                            "jump_dx": 0.0,
+                            "jump_dy": 0.0,
+                            "wanwan_cx": 0.5,
+                            "wanwan_cy": 0.5,
+                            "env_hist": [],
+                            "resampled": True,
+                        })
+                        existing_ts.add(rt)
+                        resampled_frames += 1
+
+                    # Advance forward sequentially without keyframe re-seek
+                    for _ in range(frame_stride - 1):
+                        if not cap.grab():
+                            break
+                    cur_t = rt + hi_step
+
             samples.sort(key=lambda x: float(x["t"]))
+            logger.info(
+                "Pass 2 complete video=%s resampled_frames=%d elapsed=%.1fs timed_out=%s",
+                video_id, resampled_frames, time.monotonic() - t_p2_start, pass2_timed_out,
+            )
     finally:
         cap.release()
 
     report(90, "Caching timestamps", "Saving lightweight visual cache for selective corrections...")
     save_cached_samples(video_id, samples)
+    ckpt_path.unlink(missing_ok=True)
 
     pre_buf = float(settings.get("pre_combat_seconds", PRE_COMBAT_BUFFER_SEC))
     post_buf = float(settings.get("post_combat_seconds", POST_COMBAT_BUFFER_SEC))
@@ -414,6 +516,9 @@ def analyze_video_full(
             "targeted_resample_fps": RESAMPLE_FPS,
             "resampled_ranges": resampled_ranges,
             "resampled_frames": resampled_frames,
+            "pass2_timed_out": pass2_timed_out,
+            "pass2_warnings": pass2_warnings,
+            "resumed_from_checkpoint": resumed_from_checkpoint,
             "wanwan_templates_loaded": len(matcher.templates),
             "kda_crosscheck": kda_crosscheck,
             "hero": "Wanwan",

@@ -374,21 +374,33 @@ def verify_banner_ownership(
 def scan_banner_frame(
     frame: np.ndarray,
     portrait_matcher: Optional[WanwanPortraitMatcher] = None,
+    fast_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     High-resolution ROI OCR + Wanwan portrait scanner calibrated to real MLBB HUD frames.
     - Tight top-center kill banner text ROI (excludes bottom-right skin overlays like PERFECT / K.O.)
     - Left killer portrait, right defeated enemy portrait, and below-banner assist portraits.
+    - When fast_mode=True (Pass 2 4 FPS resampling), skips Tesseract completely when no banner bar is visible.
     """
     h, w = frame.shape[:2]
-    # Tight native-resolution kill banner text box (between left killer & right victim portraits)
-    banner_text_roi = frame[int(h * 0.17) : int(h * 0.28), int(w * 0.40) : int(w * 0.60)]
     banner_bar = _banner_bar_visible(frame)
-    combined = _ocr_roi(banner_text_roi, psm_list=("6", "7"))
+    empty_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
+    if fast_mode and not banner_bar:
+        return {
+            "cleaned_text": "",
+            "banner_active": False,
+            "killer_match": empty_match,
+            "victim_present": False,
+            "assist_match": empty_match,
+            "events": [],
+        }
+
+    banner_text_roi = frame[int(h * 0.17) : int(h * 0.28), int(w * 0.40) : int(w * 0.60)]
+    combined = _ocr_roi(banner_text_roi, psm_list=("6",) if fast_mode else ("6", "7"))
 
     events: List[Dict[str, Any]] = []
-    killer_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
-    assist_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
+    killer_match: Dict[str, Any] = dict(empty_match)
+    assist_match: Dict[str, Any] = dict(empty_match)
     victim_present = False
 
     if combined:
