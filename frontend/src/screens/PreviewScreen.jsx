@@ -5,6 +5,7 @@ import { api, formatTime } from '../api';
 export default function PreviewScreen({
   video,
   timeline,
+  latestJob,
   onTimelineUpdated,
   onApproved,
 }) {
@@ -125,6 +126,25 @@ export default function PreviewScreen({
       {error && (
         <div className="card" style={{ borderColor: 'var(--accent-red)', color: '#fecaca' }}>
           {error}
+        </div>
+      )}
+
+      {latestJob && (
+        <div
+          className="card"
+          style={{
+            borderColor: latestJob.status === 'failed' ? 'var(--accent-red)' : 'var(--accent-cyan)',
+            fontSize: 13,
+          }}
+        >
+          <strong>
+            Job {latestJob.status}: {latestJob.progress ?? 0}% · {latestJob.stage || 'Pending'}
+          </strong>
+          {latestJob.error ? (
+            <div style={{ color: '#fca5a5', marginTop: 4 }}>{latestJob.error}</div>
+          ) : (
+            latestJob.message && <div style={{ opacity: 0.85, marginTop: 4 }}>{latestJob.message}</div>
+          )}
         </div>
       )}
 

@@ -19,7 +19,7 @@ from .config import (
     UPLOAD_DIR,
     probe_capabilities,
 )
-from .jobs import submit_analysis_job, submit_export_job
+from .jobs import ensure_analysis_dispatched, recover_pending_jobs, submit_analysis_job, submit_export_job
 from .models import (
     ApprovePreviewsRequest,
     ClipCorrectionRequest,
@@ -55,6 +55,7 @@ app.add_middleware(
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    recover_pending_jobs()
 
 
 @app.get("/api/health")
@@ -197,6 +198,7 @@ def get_video_detail(video_id: str) -> Dict[str, Any]:
     exports = db.list_exports(video_id)
     qc = run_quality_control(timeline, v["metadata"], v["settings"]) if timeline else None
     v["stream_url"] = f"/api/videos/{video_id}/stream"
+    v["latest_job"] = jobs[0] if jobs else None
     return {
         "video": v,
         "timeline": timeline,
@@ -231,6 +233,7 @@ def trigger_analyze(video_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Video not found.")
     for j in db.list_jobs_for_video(video_id):
         if j.get("job_type") == "analysis" and j.get("status") in ("queued", "running"):
+            ensure_analysis_dispatched(j["id"], video_id)
             return {"job_id": j["id"], "video_id": video_id, "already_running": True}
     job_id = submit_analysis_job(video_id)
     return {"job_id": job_id, "video_id": video_id, "already_running": False}

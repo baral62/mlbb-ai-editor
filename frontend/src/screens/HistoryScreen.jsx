@@ -45,6 +45,12 @@ export default function HistoryScreen({ videos, activeVideoId, onOpenVideo, onDe
                     <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 2 }}>
                       {formatTime(m.duration)} · {m.width}×{m.height} · {formatBytes(v.metadata?.file_size_bytes || 0)} · {v.clip_count ? `${v.clip_count} clips` : `${v.highlight_count || 0} highlights`} · {v.export_count || 0} exports
                     </div>
+                    {v.latest_job && (
+                      <div style={{ fontSize: '0.76rem', marginTop: 4, color: v.latest_job.status === 'failed' ? '#fca5a5' : 'var(--accent-cyan)' }}>
+                        Job {v.latest_job.status}: {v.latest_job.progress ?? 0}% · {v.latest_job.stage || 'Pending'}
+                        {v.latest_job.error ? ` — ${v.latest_job.error}` : (v.latest_job.message ? ` — ${v.latest_job.message}` : '')}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="row-wrap">

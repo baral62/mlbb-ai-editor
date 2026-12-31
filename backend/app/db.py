@@ -158,9 +158,14 @@ def list_videos() -> List[Dict[str, Any]]:
                 tl_row = conn.execute("SELECT clips_json FROM timelines WHERE video_id = ?", (v["id"],)).fetchone()
                 clip_count = len(json.loads(tl_row["clips_json"])) if tl_row else 0
                 exp_count = conn.execute("SELECT COUNT(*) FROM exports WHERE video_id = ?", (v["id"],)).fetchone()[0]
+                j_row = conn.execute(
+                    "SELECT id, job_type, status, progress, stage, message, error FROM jobs WHERE video_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (v["id"],),
+                ).fetchone()
                 v["highlight_count"] = hl_count
                 v["clip_count"] = clip_count
                 v["export_count"] = exp_count
+                v["latest_job"] = dict(j_row) if j_row else None
                 v["stream_url"] = f"/api/videos/{v['id']}/stream"
                 out.append(v)
             return out
@@ -291,6 +296,22 @@ def list_jobs_for_video(video_id: str) -> List[Dict[str, Any]]:
                 }
                 for r in rows
             ]
+        finally:
+            conn.close()
+
+
+def list_pending_analysis_jobs() -> List[Dict[str, Any]]:
+    """Return all analysis jobs still in queued or running state (oldest first) for recovery."""
+    with _LOCK:
+        conn = _conn()
+        try:
+            rows = conn.execute(
+                """SELECT id, video_id, job_type, status, progress, stage, message, error
+                   FROM jobs
+                   WHERE job_type = 'analysis' AND status IN ('queued', 'running')
+                   ORDER BY created_at ASC"""
+            ).fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()
 

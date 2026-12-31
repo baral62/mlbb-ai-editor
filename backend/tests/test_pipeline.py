@@ -84,12 +84,45 @@ def test_portrait_loading_cwd_independent_and_upload_analyze_separation():
     done = _wait_job(a1.json()["job_id"], timeout=120)
     assert done["status"] == "completed", done
 
-    # History list includes clip_count and GET /api/videos/{vid} retrieves existing previews without re-analyzing
+    # History list includes clip_count and latest_job; GET /api/videos/{vid} retrieves existing previews without re-analyzing
     hist = client.get("/api/videos").json()["videos"]
     entry = next(v for v in hist if v["id"] == vid)
     assert entry["clip_count"] >= 1
+    assert entry["latest_job"] is not None
+    assert entry["latest_job"]["progress"] == 100
     detail = client.get(f"/api/videos/{vid}").json()
     assert len(detail["timeline"]) == entry["clip_count"]
+    assert detail["video"]["latest_job"]["status"] == "completed"
+
+
+def test_queued_job_recovery_after_restart():
+    from app import db
+    from app.jobs import recover_pending_jobs
+
+    real_clip = ROOT.parent / "data" / "uploads" / "550a1d51fb.mp4"
+    if not real_clip.exists():
+        real_clip = ROOT.parent / "data" / "samples" / "sample_franco_gameplay.mp4"
+
+    # Upload video without starting analysis
+    with open(real_clip, "rb") as f:
+        up = client.post("/api/videos/upload", files={"file": (real_clip.name, f, "video/mp4")})
+    assert up.status_code == 200
+    vid = up.json()["video_id"]
+
+    # Simulate an orphaned queued job left in SQLite after a Termux server restart
+    orphan_job_id = "orphan1234"
+    db.create_job(orphan_job_id, vid, "analysis", stage="Queued", message="Waiting for analysis worker...")
+    db.update_video(vid, status="analyzing")
+
+    # Startup recovery must pick up the exact orphaned job without creating a duplicate
+    recovered = recover_pending_jobs()
+    assert recovered >= 1
+    done = _wait_job(orphan_job_id, timeout=120)
+    assert done["status"] == "completed", done
+    assert done["progress"] == 100
+    # Confirm no duplicate job was created for this video
+    jobs = db.list_jobs_for_video(vid)
+    assert [j["id"] for j in jobs] == [orphan_job_id]
 
 
 def test_real_footage_end_to_end_pipeline():

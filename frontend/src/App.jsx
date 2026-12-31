@@ -145,6 +145,7 @@ export default function App() {
           <PreviewScreen
             video={activeVideo}
             timeline={timeline}
+            latestJob={activeVideo?.latest_job || null}
             onTimelineUpdated={(nextTimeline, _qc, approved) => {
               setTimeline(nextTimeline);
               setActiveVideo((prev) =>
