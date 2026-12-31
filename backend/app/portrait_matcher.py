@@ -27,9 +27,11 @@ from .config import DATA_DIR
 WANWAN_REF_DIR = DATA_DIR / "wanwan_refs"
 WANWAN_REF_DIR.mkdir(parents=True, exist_ok=True)
 
-# Verified MLBB 16:9 top-center notification banner portrait ROIs (normalized x0, y0, x1, y1)
-KILLER_PORTRAIT_ROI = (0.16, 0.06, 0.36, 0.26)
-ASSIST_PORTRAIT_ROI = (0.24, 0.22, 0.76, 0.34)
+# Calibrated MLBB top-center notification banner portrait ROIs (normalized x0, y0, x1, y1)
+# Verified against real 2000x923 mobile frames while also covering standard 16:9 HUD layouts
+KILLER_PORTRAIT_ROI = (0.34, 0.16, 0.44, 0.28)
+VICTIM_PORTRAIT_ROI = (0.56, 0.16, 0.66, 0.28)
+ASSIST_PORTRAIT_ROI = (0.35, 0.25, 0.65, 0.35)
 
 # Matching thresholds (combined score in [0, 1])
 MATCH_CONFIRMED_THRESHOLD = 0.68
@@ -218,7 +220,7 @@ class WanwanPortraitMatcher:
 
 def crop_banner_portrait_regions(frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Extract native-resolution killer portrait ROI and assist portrait strip ROI
+    Extract native-resolution killer portrait ROI (left) and assist portrait strip ROI (below)
     from the MLBB top-center notification banner area.
     """
     h, w = frame.shape[:2]
@@ -227,6 +229,34 @@ def crop_banner_portrait_regions(frame: np.ndarray) -> Tuple[np.ndarray, np.ndar
     killer_roi = frame[int(h * ky0) : int(h * ky1), int(w * kx0) : int(w * kx1)]
     assist_roi = frame[int(h * ay0) : int(h * ay1), int(w * ax0) : int(w * ax1)]
     return killer_roi, assist_roi
+
+
+def crop_all_banner_portraits(frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Extract native-resolution (killer_left_roi, victim_right_roi, assist_below_roi)
+    from the MLBB top-center notification banner.
+    """
+    h, w = frame.shape[:2]
+    kx0, ky0, kx1, ky1 = KILLER_PORTRAIT_ROI
+    vx0, vy0, vx1, vy1 = VICTIM_PORTRAIT_ROI
+    ax0, ay0, ax1, ay1 = ASSIST_PORTRAIT_ROI
+    killer_roi = frame[int(h * ky0) : int(h * ky1), int(w * kx0) : int(w * kx1)]
+    victim_roi = frame[int(h * vy0) : int(h * vy1), int(w * vx0) : int(w * vx1)]
+    assist_roi = frame[int(h * ay0) : int(h * ay1), int(w * ax0) : int(w * ax1)]
+    return killer_roi, victim_roi, assist_roi
+
+
+def detect_victim_portrait(victim_roi: np.ndarray) -> bool:
+    """
+    Detect whether a defeated enemy hero portrait (circular frame with red slash/border)
+    is present on the right side of a kill banner.
+    """
+    if not _is_readable(victim_roi):
+        return False
+    hsv = cv2.cvtColor(victim_roi, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    red_slash = ((hue <= 12) | (hue >= 165)) & (sat > 95) & (val > 80)
+    return float(np.mean(red_slash)) > 0.035
 
 
 def list_reference_templates() -> List[Dict[str, Any]]:

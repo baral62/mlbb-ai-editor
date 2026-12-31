@@ -1,17 +1,62 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import pytesseract
 
-from .portrait_matcher import WanwanPortraitMatcher, crop_banner_portrait_regions
+from .portrait_matcher import (
+    WanwanPortraitMatcher,
+    crop_all_banner_portraits,
+    detect_victim_portrait,
+)
 from .wanwan_knowledge import WANWAN_KNOWLEDGE
 
 _NON_ALNUM = re.compile(r"[^a-z0-9\s]+")
 _DEFAULT_MATCHER: Optional[WanwanPortraitMatcher] = None
+
+# Skin-specific overlays & non-kill banners to ignore (never treat as kill banners)
+NON_KILL_OVERLAY_PHRASES = (
+    "perfect",
+    "superb control",
+    "jungle invaded",
+    "k o",
+)
+
+# Extended kill banner phrases observed in real MLBB gameplay (including minor OCR typos)
+KILL_BANNER_EXTRA_PHRASES = (
+    "solo kill",
+    "solnkill",
+    "solokill",
+    "has slain",
+    "hasslain",
+    "killing spr",
+    "kilaing spr",
+    "kilting spr",
+    "kill spred",
+    "meganrill",
+    "mega kill",
+    "megakill",
+    "megaktll",
+    "megaskill",
+    "unstopp",
+    "double kill",
+    "doublekill",
+    "triple kill",
+    "triplekill",
+    "triplekiil",
+    "maniac",
+    "savage",
+    "shutdown",
+    "shut down",
+    "godlike",
+    "legendary",
+    "monster kill",
+    "wiped out",
+    "wipeout",
+)
 
 
 def _get_default_matcher() -> WanwanPortraitMatcher:
@@ -39,22 +84,127 @@ def _preprocess_banner(img: np.ndarray) -> List[np.ndarray]:
     if w < 640:
         scale = 640.0 / max(1, w)
         gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    _, thresh_bright = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY)
+    _, thresh_bright = cv2.threshold(gray, 160, 255, cv2.THRESH_BINARY)
     _, thresh_otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     if float(np.mean(thresh_otsu)) < 110:
         thresh_otsu = cv2.bitwise_not(thresh_otsu)
     return [thresh_bright, thresh_otsu]
 
 
+def _ocr_roi(roi: np.ndarray, psm_list: Tuple[str, ...] = ("6", "11"), extra: str = "") -> str:
+    if roi is None or roi.size == 0:
+        return ""
+    texts: List[str] = []
+    for pre in _preprocess_banner(roi):
+        for psm in psm_list:
+            cfg = f"--oem 3 --psm {psm} -l eng {extra}".strip()
+            try:
+                txt = pytesseract.image_to_string(pre, config=cfg, timeout=3)
+            except Exception:
+                continue
+            cleaned = _clean_text(txt)
+            if cleaned:
+                texts.append(cleaned)
+    return " ".join(texts)
+
+
 def _banner_bar_visible(frame: np.ndarray) -> bool:
     """Lightweight check for whether a stylized notification banner is visible in upper-center."""
     h, w = frame.shape[:2]
-    banner_roi = frame[int(h * 0.06) : int(h * 0.28), int(w * 0.18) : int(w * 0.82)]
+    banner_roi = frame[int(h * 0.16) : int(h * 0.28), int(w * 0.36) : int(w * 0.64)]
     if banner_roi.size == 0:
         return False
     hsv = cv2.cvtColor(banner_roi, cv2.COLOR_BGR2HSV)
-    colored = (hsv[:, :, 1] > 95) & (hsv[:, :, 2] > 110)
+    colored = (hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 100)
     return float(np.mean(colored)) > 0.06
+
+
+def read_top_right_kda(frame: np.ndarray) -> Optional[Tuple[int, int, int]]:
+    """
+    Read Wanwan's top-right KDA counter (Kills / Deaths / Assists) from native-resolution HUD ROI.
+    Returns (K, D, A) or None if unreadable.
+    """
+    h, w = frame.shape[:2]
+    kda_roi = frame[int(h * 0.015) : int(h * 0.075), int(w * 0.72) : int(w * 0.86)]
+    if kda_roi.size == 0:
+        return None
+    gray = cv2.cvtColor(kda_roi, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    for thr in (155, 130):
+        _, thresh = cv2.threshold(gray, thr, 255, cv2.THRESH_BINARY_INV)
+        try:
+            raw = pytesseract.image_to_string(
+                thresh,
+                config="--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789 ",
+                timeout=2,
+            )
+        except Exception:
+            continue
+        nums = [int(x) for x in re.findall(r"\d+", raw)]
+        if len(nums) >= 3:
+            k, d, a = nums[0], nums[1], nums[2]
+            if 0 <= k <= 60 and 0 <= d <= 40 and 0 <= a <= 60:
+                return (k, d, a)
+    return None
+
+
+def scan_outcome_and_scoreboard(frame: np.ndarray) -> Dict[str, Any]:
+    """
+    Detect Victory, Defeat, and final scoreboard screens (and extract player final KDA when visible).
+    """
+    h, w = frame.shape[:2]
+    center_roi = frame[int(h * 0.38) : int(h * 0.58), int(w * 0.28) : int(w * 0.72)]
+    top_roi = frame[int(h * 0.02) : int(h * 0.16), int(w * 0.30) : int(w * 0.70)]
+
+    center_txt = _ocr_roi(center_roi, psm_list=("6", "11"))
+    # Also test high-brightness inverted threshold for metallic gold VICTORY/DEFEAT text
+    if "victory" not in center_txt and "defeat" not in center_txt and center_roi.size > 0:
+        cg = cv2.cvtColor(center_roi, cv2.COLOR_BGR2GRAY)
+        _, cth = cv2.threshold(cg, 190, 255, cv2.THRESH_BINARY_INV)
+        try:
+            center_txt += " " + _clean_text(pytesseract.image_to_string(cth, config="--oem 3 --psm 6 -l eng", timeout=2))
+        except Exception:
+            pass
+
+    top_txt = _ocr_roi(top_roi, psm_list=("6",))
+
+    outcome: Optional[str] = None
+    is_scoreboard = False
+    final_kda: Optional[Tuple[int, int, int]] = None
+
+    if "victory" in center_txt or "v1ctory" in center_txt:
+        outcome = "victory"
+    elif "defeat" in center_txt or "d3feat" in center_txt:
+        outcome = "defeat"
+
+    # Scoreboard has VICTORY/DEFEAT in top header + team scores + player rows
+    if "victory" in top_txt or "defeat" in top_txt:
+        is_scoreboard = True
+        if outcome is None:
+            outcome = "victory" if "victory" in top_txt else "defeat"
+        # Row 1 KDA region (top-left player row on MLBB scoreboard)
+        row_roi = frame[int(h * 0.21) : int(h * 0.28), int(w * 0.29) : int(w * 0.42)]
+        if row_roi.size > 0:
+            gray = cv2.cvtColor(row_roi, cv2.COLOR_BGR2GRAY)
+            gray = cv2.resize(gray, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+            _, th = cv2.threshold(gray, 145, 255, cv2.THRESH_BINARY_INV)
+            try:
+                raw = pytesseract.image_to_string(
+                    th,
+                    config="--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789 ",
+                    timeout=2,
+                )
+                nums = [int(x) for x in re.findall(r"\d+", raw)]
+                if len(nums) >= 3 and nums[0] <= 60 and nums[1] <= 40 and nums[2] <= 60:
+                    final_kda = (nums[0], nums[1], nums[2])
+            except Exception:
+                pass
+
+    return {
+        "outcome": outcome,
+        "is_scoreboard": is_scoreboard,
+        "final_kda": final_kda,
+    }
 
 
 def verify_banner_ownership(
@@ -64,11 +214,23 @@ def verify_banner_ownership(
 ) -> List[Dict[str, Any]]:
     """
     Determine Wanwan ownership strictly from OCR banner text + Wanwan portrait recognition.
-    Never treats ally color or generic assist portrait presence as proof of Wanwan ownership.
-    Returns list of event dicts with `type`, `verified_visual`, `uncertain`, `killer_score`, `assist_score`.
+    Never treats ally color, generic assist portrait presence, or skin overlays (PERFECT/K.O.) as kill banners.
     """
     if not cleaned_text:
         return []
+
+    # Reject non-kill overlays (e.g., skin PERFECT / K.O. / Superb Control / Jungle Invaded)
+    if any(p in cleaned_text for p in NON_KILL_OVERLAY_PHRASES):
+        has_real_kill = any(
+            p in cleaned_text
+            for p in (
+                "first blood", "double kill", "triple kill", "maniac", "savage",
+                "killing spr", "mega kill", "meganrill", "unstopp", "shutdown", "shut down",
+                "solo kill", "has slain",
+            )
+        )
+        if not has_real_kill:
+            return []
 
     banners_cfg = WANWAN_KNOWLEDGE["banners"]
     events: List[Dict[str, Any]] = []
@@ -77,12 +239,14 @@ def verify_banner_ownership(
     is_enemy_banner = (not has_player_owner) and any(p in cleaned_text for p in banners_cfg["enemy_ownership_phrases"])
     has_ally_kill = any(p in cleaned_text for p in banners_cfg["ally_kill_phrases"])
     has_first_blood = any(p in cleaned_text for p in banners_cfg["first_blood_phrases"])
-    has_personal_kill_phrase = any(p in cleaned_text for p in banners_cfg["personal_kill_phrases"])
+    has_personal_kill_phrase = (
+        any(p in cleaned_text for p in banners_cfg["personal_kill_phrases"])
+        or any(p in cleaned_text for p in KILL_BANNER_EXTRA_PHRASES)
+    )
 
     # 1. First Blood: confirmed ONLY when both First Blood banner AND Wanwan portrait ownership are verified.
     if has_first_blood and not is_enemy_banner:
         if has_ally_kill:
-            # Another ally got First Blood; check if Wanwan assisted
             if assist_match["matched"]:
                 events.append({
                     "type": "assist",
@@ -133,7 +297,6 @@ def verify_banner_ownership(
     # 2. Non-First-Blood kill / assist banners
     elif not is_enemy_banner and (has_personal_kill_phrase or has_ally_kill):
         if has_ally_kill:
-            # Another ally got the kill -> only include if Wanwan's portrait is verified in assist region
             if assist_match["matched"]:
                 events.append({
                     "type": "assist",
@@ -153,7 +316,6 @@ def verify_banner_ownership(
                     "text": cleaned_text[:120],
                 })
         else:
-            # Kill banner (Double/Triple/Maniac/Savage/You have slain/etc.)
             if killer_match["matched"]:
                 events.append({
                     "type": "personal_kill",
@@ -182,7 +344,7 @@ def verify_banner_ownership(
                     "text": cleaned_text[:120],
                 })
 
-    # 3. Objective banners (Turtle / Lord) — Wanwan participation checked in analyzer
+    # 3. Objective banners (Turtle / Lord)
     if any(p in cleaned_text for p in banners_cfg["objective_turtle_phrases"]):
         events.append({
             "type": "objective_turtle",
@@ -206,36 +368,27 @@ def scan_banner_frame(
     portrait_matcher: Optional[WanwanPortraitMatcher] = None,
 ) -> Dict[str, Any]:
     """
-    Strictly visual MLBB notification banner & Wanwan portrait scanner on native-resolution crops.
-    Never uses audio, ally ring color, or generic assist edge density as ownership proof.
+    High-resolution ROI OCR + Wanwan portrait scanner calibrated to real MLBB HUD frames.
+    - Tight top-center kill banner text ROI (excludes bottom-right skin overlays like PERFECT / K.O.)
+    - Left killer portrait, right defeated enemy portrait, and below-banner assist portraits.
     """
     h, w = frame.shape[:2]
-    roi = frame[int(h * 0.06) : int(h * 0.34), int(w * 0.14) : int(w * 0.86)]
+    # Tight native-resolution kill banner text box (between left killer & right victim portraits)
+    banner_text_roi = frame[int(h * 0.17) : int(h * 0.28), int(w * 0.40) : int(w * 0.60)]
     banner_bar = _banner_bar_visible(frame)
+    combined = _ocr_roi(banner_text_roi, psm_list=("6", "7"))
 
-    best_texts: List[str] = []
-    if roi.size > 0:
-        for v_idx, pre in enumerate(_preprocess_banner(roi)):
-            psm = "6" if v_idx == 0 else "11"
-            config = f"--oem 3 --psm {psm} -l eng"
-            try:
-                txt = pytesseract.image_to_string(pre, config=config, timeout=3)
-            except Exception:
-                continue
-            cleaned = _clean_text(txt)
-            if cleaned:
-                best_texts.append(cleaned)
-
-    combined = " ".join(best_texts)
     events: List[Dict[str, Any]] = []
     killer_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
     assist_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
+    victim_present = False
 
     if combined:
         matcher = portrait_matcher if portrait_matcher is not None else _get_default_matcher()
-        killer_roi, assist_roi = crop_banner_portrait_regions(frame)
-        killer_match = matcher.match_region(killer_roi, scales=(32, 40, 48, 56))
-        assist_match = matcher.match_region(assist_roi, scales=(24, 32, 40, 48))
+        killer_roi, victim_roi, assist_roi = crop_all_banner_portraits(frame)
+        killer_match = matcher.match_region(killer_roi, scales=(48, 56, 68, 80))
+        assist_match = matcher.match_region(assist_roi, scales=(28, 36, 44, 52))
+        victim_present = detect_victim_portrait(victim_roi)
         events = verify_banner_ownership(combined, killer_match, assist_match)
 
     relevant_banner_visible = bool(events) or (banner_bar and bool(combined) and len(combined) >= 4)
@@ -243,6 +396,7 @@ def scan_banner_frame(
         "cleaned_text": combined,
         "banner_active": relevant_banner_visible,
         "killer_match": killer_match,
+        "victim_present": victim_present,
         "assist_match": assist_match,
         "events": events,
     }

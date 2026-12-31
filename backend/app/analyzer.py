@@ -9,7 +9,7 @@ import cv2
 
 from .config import ANALYSIS_SAMPLE_FPS, CHUNK_DIR, CHUNK_DURATION_SECONDS
 from .cv_analyzer import compute_frame_metrics
-from .ocr_engine import scan_banner_frame
+from .ocr_engine import read_top_right_kda, scan_banner_frame, scan_outcome_and_scoreboard
 from .portrait_matcher import WanwanPortraitMatcher
 from .video_utils import plan_chunks, probe_video
 from .wanwan_knowledge import (
@@ -284,6 +284,10 @@ def analyze_video_full(
 
     samples: List[Dict[str, Any]] = []
     prev_small = None
+    prev_kda: Optional[Tuple[int, int, int]] = None
+    detected_outcome: Optional[str] = None
+    scoreboard_detected = False
+    final_kda: Optional[Tuple[int, int, int]] = None
     resampled_ranges: List[Tuple[float, float]] = []
     resampled_frames = 0
 
@@ -305,6 +309,28 @@ def analyze_video_full(
                 prev_small = cv_m["small"]
                 ocr_res = scan_banner_frame(frame, portrait_matcher=matcher)
 
+                # Track top-right KDA counter across consecutive frames to cross-check kills & assists
+                curr_kda = read_top_right_kda(frame)
+                kda_kill_inc = False
+                kda_assist_inc = False
+                if curr_kda is not None and prev_kda is not None:
+                    if curr_kda[0] == prev_kda[0] + 1 and curr_kda[1] >= prev_kda[1]:
+                        kda_kill_inc = True
+                    if curr_kda[2] == prev_kda[2] + 1 and curr_kda[1] >= prev_kda[1]:
+                        kda_assist_inc = True
+                if curr_kda is not None:
+                    prev_kda = curr_kda
+
+                # Check Victory/Defeat/Scoreboard only in the final 15% of the video (saves CPU)
+                if t >= duration * 0.85:
+                    out_res = scan_outcome_and_scoreboard(frame)
+                    if out_res["outcome"] and detected_outcome is None:
+                        detected_outcome = out_res["outcome"]
+                    if out_res["is_scoreboard"]:
+                        scoreboard_detected = True
+                    if out_res["final_kda"] is not None:
+                        final_kda = out_res["final_kda"]
+
                 samples.append({
                     "t": round(t, 2),
                     "combat_intensity": cv_m["combat_intensity"],
@@ -312,6 +338,9 @@ def analyze_video_full(
                     "flash_score": cv_m["flash_score"],
                     "banner_active": ocr_res["banner_active"],
                     "events": ocr_res["events"],
+                    "kda": list(curr_kda) if curr_kda else None,
+                    "kda_kill_inc": kda_kill_inc,
+                    "kda_assist_inc": kda_assist_inc,
                     "jump_dx": cv_m["jump_dx"],
                     "jump_dy": cv_m["jump_dy"],
                     "wanwan_cx": cv_m["wanwan_cx"],
@@ -363,6 +392,17 @@ def analyze_video_full(
     post_buf = float(settings.get("post_combat_seconds", POST_COMBAT_BUFFER_SEC))
     raw_clips = extract_wanwan_fights_from_samples(samples, duration, pre_buffer=pre_buf, post_buffer=post_buf)
 
+    # Cross-check detected personal kills & assists against final KDA when available
+    kda_kill_incs = sum(1 for s in samples if s.get("kda_kill_inc"))
+    kda_assist_incs = sum(1 for s in samples if s.get("kda_assist_inc"))
+    kda_crosscheck = {
+        "final_kda": list(final_kda) if final_kda else (list(prev_kda) if prev_kda else None),
+        "kda_kill_increments_observed": kda_kill_incs,
+        "kda_assist_increments_observed": kda_assist_incs,
+        "outcome": detected_outcome,
+        "scoreboard_detected": scoreboard_detected,
+    }
+
     report(96, "Finalizing fights", f"Detected {len(raw_clips)} raw fight segment(s) before consolidation.")
     return {
         "metadata": metadata,
@@ -375,6 +415,7 @@ def analyze_video_full(
             "resampled_ranges": resampled_ranges,
             "resampled_frames": resampled_frames,
             "wanwan_templates_loaded": len(matcher.templates),
+            "kda_crosscheck": kda_crosscheck,
             "hero": "Wanwan",
             "raw_fight_count": len(raw_clips),
         },
