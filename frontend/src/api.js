@@ -37,6 +37,17 @@ export function formatBytes(bytes) {
 export const api = {
   getCapabilities: () => request('/capabilities'),
   getWanwanKnowledge: () => request('/knowledge/wanwan'),
+  listTemplates: () => request('/calibration/templates'),
+  uploadTemplate: (file, label = 'wanwan') => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('label', label);
+    return request('/calibration/templates/upload', { method: 'POST', body: fd });
+  },
+  calibrateFromVideo: (payload) =>
+    request('/calibration/templates/from-video', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTemplate: (filename) =>
+    request(`/calibration/templates/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
   listVideos: () => request('/videos'),
   getVideo: (id) => request(`/videos/${id}`),
   deleteVideo: (id) => request(`/videos/${id}`, { method: 'DELETE' }),

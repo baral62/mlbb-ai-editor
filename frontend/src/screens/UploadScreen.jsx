@@ -1,13 +1,21 @@
-import React, { useRef, useState } from 'react';
-import { AlertCircle, Film, Sparkles, Upload } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertCircle, Film, ImagePlus, Sparkles, Trash2, Upload } from 'lucide-react';
 import { api, formatBytes } from '../api';
 
 export default function UploadScreen({ capabilities, onUploaded }) {
   const inputRef = useRef(null);
+  const tplInputRef = useRef(null);
   const [selectedFile, setSelectedFile] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [error, setError] = useState('');
+  const [templates, setTemplates] = useState([]);
+  const [tplLabel, setTplLabel] = useState('wanwan_default');
+  const [tplBusy, setTplBusy] = useState(false);
+
+  useEffect(() => {
+    api.listTemplates().then((res) => setTemplates(res.templates || [])).catch(() => {});
+  }, []);
 
   const handleFile = (file) => {
     setError('');
@@ -30,6 +38,32 @@ export default function UploadScreen({ capabilities, onUploaded }) {
     } catch (err) {
       setError(err.message);
       setUploading(false);
+    }
+  };
+
+  const handleUploadTemplate = async (file) => {
+    if (!file) return;
+    setTplBusy(true);
+    setError('');
+    try {
+      const res = await api.uploadTemplate(file, tplLabel || 'wanwan');
+      setTemplates(res.templates || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
+  const handleDeleteTemplate = async (filename) => {
+    setTplBusy(true);
+    try {
+      const res = await api.deleteTemplate(filename);
+      setTemplates(res.templates || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTplBusy(false);
     }
   };
 
@@ -100,6 +134,67 @@ export default function UploadScreen({ capabilities, onUploaded }) {
         <Sparkles size={18} />
         {uploading ? 'Uploading...' : 'Upload & Analyze Wanwan Match'}
       </button>
+
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <strong>Wanwan Portrait Calibration ({templates.length} loaded)</strong>
+          <span style={{ fontSize: 12, opacity: 0.75 }}>Local templates in data/wanwan_refs/</span>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            type="text"
+            value={tplLabel}
+            onChange={(e) => setTplLabel(e.target.value)}
+            placeholder="Skin / HUD label"
+            style={{
+              flex: 1,
+              minWidth: 140,
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: '1px solid rgba(255,255,255,0.14)',
+              background: 'rgba(0,0,0,0.25)',
+              color: 'inherit',
+            }}
+          />
+          <input
+            ref={tplInputRef}
+            type="file"
+            accept=".png,.jpg,.jpeg,.webp,image/*"
+            style={{ display: 'none' }}
+            onChange={(e) => handleUploadTemplate(e.target.files?.[0])}
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={tplBusy}
+            onClick={() => tplInputRef.current?.click()}
+          >
+            <ImagePlus size={15} /> Add Portrait Crop
+          </button>
+        </div>
+        {templates.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {templates.map((t) => (
+              <div
+                key={t.filename}
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}
+              >
+                <span className="mono">
+                  {t.filename} ({t.width}×{t.height})
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={tplBusy}
+                  onClick={() => handleDeleteTemplate(t.filename)}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

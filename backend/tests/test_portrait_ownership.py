@@ -153,3 +153,73 @@ def test_targeted_resampling_only_covers_suspected_windows():
     assert ranges == [(118.0, 122.0)]
     total_resampled_sec = sum(e - s for s, e in ranges)
     assert total_resampled_sec == 4.0  # < 1% of full video, never full-video high-FPS
+
+
+def test_robustness_resized_compressed_blurred_and_shifted_portraits():
+    m = _matcher()
+    base = _make_wanwan_portrait(64)
+
+    # 1. Resized (smaller & larger HUD scales)
+    for sz in (32, 40, 56):
+        resized = cv2.resize(base, (sz, sz), interpolation=cv2.INTER_AREA)
+        res = m.match_region(resized)
+        assert res["matched"] is True, f"Failed resized {sz}x{sz}: {res}"
+
+    # 2. Heavy JPEG compression (quality=25, simulating compressed mobile recording)
+    ok, buf = cv2.imencode(".jpg", base, [int(cv2.IMWRITE_JPEG_QUALITY), 25])
+    assert ok
+    compressed = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    res_comp = m.match_region(compressed)
+    assert res_comp["matched"] is True, f"Failed compressed: {res_comp}"
+
+    # 3. Gaussian blur (motion/scaling blur)
+    blurred = cv2.GaussianBlur(base, (3, 3), 0.8)
+    res_blur = m.match_region(blurred)
+    assert res_blur["matched"] is True, f"Failed blurred: {res_blur}"
+
+    # 4. Slight brightness/contrast shift
+    shifted = cv2.convertScaleAbs(base, alpha=1.08, beta=12)
+    res_shift = m.match_region(shifted)
+    assert res_shift["matched"] is True, f"Failed brightness-shifted: {res_shift}"
+
+
+def test_multi_template_skins_and_other_ally_rejection():
+    skin_a = _make_wanwan_portrait(48)
+    # Alternate Wanwan skin (green/orange motif)
+    skin_b = np.zeros((48, 48, 3), dtype=np.uint8)
+    skin_b[:, :] = (30, 50, 30)
+    cv2.circle(skin_b, (24, 24), 19, (60, 200, 120), -1)
+    cv2.rectangle(skin_b, (10, 12), (38, 24), (40, 140, 250), -1)
+    cv2.circle(skin_b, (18, 28), 3, (15, 15, 15), -1)
+    cv2.circle(skin_b, (30, 28), 3, (15, 15, 15), -1)
+
+    m = WanwanPortraitMatcher(templates=[skin_a, skin_b])
+    assert m.match_region(skin_a)["matched"] is True
+    assert m.match_region(skin_b)["matched"] is True
+    assert m.match_region(_make_other_ally_portrait(48))["matched"] is False
+
+
+def test_local_calibration_api_upload_list_and_delete():
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    ok, buf = cv2.imencode(".png", _make_wanwan_portrait(48))
+    assert ok
+
+    up = client.post(
+        "/api/calibration/templates/upload",
+        files={"file": ("wanwan_test.png", buf.tobytes(), "image/png")},
+        data={"label": "test_skin"},
+    )
+    assert up.status_code == 200, up.text
+    fname = up.json()["saved"]["filename"]
+
+    lst = client.get("/api/calibration/templates")
+    assert lst.status_code == 200
+    assert any(t["filename"] == fname for t in lst.json()["templates"])
+
+    # Clean up synthetic test template so data/wanwan_refs/ is not polluted
+    dl = client.delete(f"/api/calibration/templates/{fname}")
+    assert dl.status_code == 200
+    assert not any(t["filename"] == fname for t in dl.json()["templates"])

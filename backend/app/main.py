@@ -27,6 +27,15 @@ from .models import (
     ExportRequest,
     TimelineUpdateRequest,
 )
+from .ocr_engine import reset_default_matcher
+from .portrait_matcher import (
+    ASSIST_PORTRAIT_ROI,
+    KILLER_PORTRAIT_ROI,
+    delete_reference_template,
+    list_reference_templates,
+    save_reference_template_bytes,
+    save_reference_template_from_video,
+)
 from .qc import run_quality_control
 from .timeline import apply_selective_correction, consolidate_clips
 from .video_utils import probe_video
@@ -61,6 +70,62 @@ def capabilities() -> Dict[str, Any]:
 @app.get("/api/knowledge/wanwan")
 def wanwan_knowledge() -> Dict[str, Any]:
     return get_wanwan_knowledge()
+
+
+@app.get("/api/calibration/templates")
+def get_calibration_templates() -> Dict[str, Any]:
+    return {
+        "templates": list_reference_templates(),
+        "killer_roi": KILLER_PORTRAIT_ROI,
+        "assist_roi": ASSIST_PORTRAIT_ROI,
+    }
+
+
+@app.post("/api/calibration/templates/upload")
+async def upload_calibration_template(
+    file: UploadFile = File(...),
+    label: str = Form("wanwan"),
+) -> Dict[str, Any]:
+    raw = await file.read()
+    try:
+        saved = save_reference_template_bytes(raw, label=label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    reset_default_matcher()
+    return {"saved": saved, "templates": list_reference_templates()}
+
+
+@app.post("/api/calibration/templates/from-video")
+def calibrate_template_from_video(body: Dict[str, Any]) -> Dict[str, Any]:
+    video_id = str(body.get("video_id") or "")
+    v = db.get_video(video_id)
+    if not v:
+        raise HTTPException(status_code=404, detail="Video not found.")
+    ts = float(body.get("timestamp_sec") or 0.0)
+    region = str(body.get("region") or "killer")
+    label = str(body.get("label") or f"wanwan_{region}")
+    custom_box = body.get("custom_box")
+    box_tuple = tuple(float(x) for x in custom_box) if isinstance(custom_box, list) and len(custom_box) == 4 else None
+    try:
+        saved = save_reference_template_from_video(
+            Path(v["stored_path"]),
+            timestamp_sec=ts,
+            region=region,
+            label=label,
+            custom_box=box_tuple,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    reset_default_matcher()
+    return {"saved": saved, "templates": list_reference_templates()}
+
+
+@app.delete("/api/calibration/templates/{filename}")
+def remove_calibration_template(filename: str) -> Dict[str, Any]:
+    if not delete_reference_template(filename):
+        raise HTTPException(status_code=404, detail="Template not found.")
+    reset_default_matcher()
+    return {"deleted": filename, "templates": list_reference_templates()}
 
 
 @app.post("/api/videos/upload")

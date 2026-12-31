@@ -21,6 +21,11 @@ def _get_default_matcher() -> WanwanPortraitMatcher:
     return _DEFAULT_MATCHER
 
 
+def reset_default_matcher() -> None:
+    global _DEFAULT_MATCHER
+    _DEFAULT_MATCHER = None
+
+
 def _clean_text(text: str) -> str:
     lowered = text.lower().replace("\n", " ")
     lowered = _NON_ALNUM.sub(" ", lowered)
