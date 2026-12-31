@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
 import pytesseract
 
+from .portrait_matcher import WanwanPortraitMatcher, crop_banner_portrait_regions
 from .wanwan_knowledge import WANWAN_KNOWLEDGE
 
 _NON_ALNUM = re.compile(r"[^a-z0-9\s]+")
+_DEFAULT_MATCHER: Optional[WanwanPortraitMatcher] = None
+
+
+def _get_default_matcher() -> WanwanPortraitMatcher:
+    global _DEFAULT_MATCHER
+    if _DEFAULT_MATCHER is None:
+        _DEFAULT_MATCHER = WanwanPortraitMatcher()
+    return _DEFAULT_MATCHER
 
 
 def _clean_text(text: str) -> str:
@@ -32,74 +41,175 @@ def _preprocess_banner(img: np.ndarray) -> List[np.ndarray]:
     return [thresh_bright, thresh_otsu]
 
 
-def _detect_portrait_cues(frame: np.ndarray) -> Dict[str, Any]:
-    """
-    Inspect MLBB top-center notification banner portrait regions:
-    - Left killer portrait (blue/teal/gold ally-owned ring vs red enemy ring)
-    - Assist portrait strip (small circular portraits below/beside killer portrait)
-    - Active banner presence (high-contrast stylized banner bar in upper-center)
-    """
+def _banner_bar_visible(frame: np.ndarray) -> bool:
+    """Lightweight check for whether a stylized notification banner is visible in upper-center."""
     h, w = frame.shape[:2]
-    banner_roi = frame[int(h * 0.06):int(h * 0.28), int(w * 0.18):int(w * 0.82)]
+    banner_roi = frame[int(h * 0.06) : int(h * 0.28), int(w * 0.18) : int(w * 0.82)]
     if banner_roi.size == 0:
-        return {"banner_active": False, "killer_is_ally_color": False, "assist_portraits_present": False}
-
+        return False
     hsv = cv2.cvtColor(banner_roi, cv2.COLOR_BGR2HSV)
-    sat = hsv[:, :, 1]
-    val = hsv[:, :, 2]
-    hue = hsv[:, :, 0]
-
-    # Banner bar has concentrated saturated gold/blue/red pixels in upper-center
-    banner_colored = ((sat > 95) & (val > 110))
-    banner_active = float(np.mean(banner_colored)) > 0.06
-
-    # Left portrait zone (killer portrait)
-    bh, bw = banner_roi.shape[:2]
-    left_zone = hsv[:, : max(1, int(bw * 0.28))]
-    lh, ls, lv = left_zone[:, :, 0], left_zone[:, :, 1], left_zone[:, :, 2]
-    ally_blue_gold = float(np.mean(((lh >= 85) & (lh <= 130) & (ls > 80) & (lv > 90)) | ((lh >= 15) & (lh <= 35) & (ls > 100) & (lv > 120))))
-    enemy_red = float(np.mean((((lh <= 10) | (lh >= 165)) & (ls > 110) & (lv > 90))))
-    killer_is_ally_color = ally_blue_gold > enemy_red * 1.15 and ally_blue_gold > 0.04
-
-    # Assist portrait strip sits slightly below the main banner text
-    assist_roi = frame[int(h * 0.22):int(h * 0.34), int(w * 0.24):int(w * 0.76)]
-    assist_portraits_present = False
-    if assist_roi.size > 0:
-        ag = cv2.cvtColor(assist_roi, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(ag, 90, 190)
-        # Small circular assist portraits produce localized dense edge clusters
-        assist_portraits_present = float(np.mean(edges > 0)) > 0.055
-
-    return {
-        "banner_active": banner_active,
-        "killer_is_ally_color": killer_is_ally_color,
-        "assist_portraits_present": assist_portraits_present,
-    }
+    colored = (hsv[:, :, 1] > 95) & (hsv[:, :, 2] > 110)
+    return float(np.mean(colored)) > 0.06
 
 
-def scan_banner_frame(frame: np.ndarray) -> Dict[str, Any]:
+def verify_banner_ownership(
+    cleaned_text: str,
+    killer_match: Dict[str, Any],
+    assist_match: Dict[str, Any],
+) -> List[Dict[str, Any]]:
     """
-    Strictly visual MLBB notification banner & portrait scanner for Wanwan POV.
-    Never uses audio. Returns:
-    - cleaned_text: OCR string from banner ROIs
-    - banner_active: True if a relevant notification banner is visible
-    - events: list of verified visual events:
-        - first_blood_wanwan (only when visually owned by Wanwan/player)
-        - personal_kill
-        - assist (verified visually via kill/ally-slain banner + assist portrait/ownership cue)
-        - objective_turtle
-        - objective_lord
+    Determine Wanwan ownership strictly from OCR banner text + Wanwan portrait recognition.
+    Never treats ally color or generic assist portrait presence as proof of Wanwan ownership.
+    Returns list of event dicts with `type`, `verified_visual`, `uncertain`, `killer_score`, `assist_score`.
+    """
+    if not cleaned_text:
+        return []
+
+    banners_cfg = WANWAN_KNOWLEDGE["banners"]
+    events: List[Dict[str, Any]] = []
+
+    has_player_owner = any(p in cleaned_text for p in banners_cfg["player_ownership_phrases"])
+    is_enemy_banner = (not has_player_owner) and any(p in cleaned_text for p in banners_cfg["enemy_ownership_phrases"])
+    has_ally_kill = any(p in cleaned_text for p in banners_cfg["ally_kill_phrases"])
+    has_first_blood = any(p in cleaned_text for p in banners_cfg["first_blood_phrases"])
+    has_personal_kill_phrase = any(p in cleaned_text for p in banners_cfg["personal_kill_phrases"])
+
+    # 1. First Blood: confirmed ONLY when both First Blood banner AND Wanwan portrait ownership are verified.
+    if has_first_blood and not is_enemy_banner:
+        if has_ally_kill:
+            # Another ally got First Blood; check if Wanwan assisted
+            if assist_match["matched"]:
+                events.append({
+                    "type": "assist",
+                    "verified_visual": True,
+                    "uncertain": False,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+            elif assist_match["uncertain"]:
+                events.append({
+                    "type": "first_blood_uncertain",
+                    "verified_visual": False,
+                    "uncertain": True,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+        else:
+            if killer_match["matched"]:
+                events.append({
+                    "type": "first_blood_wanwan",
+                    "verified_visual": True,
+                    "uncertain": False,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+            elif killer_match["uncertain"]:
+                events.append({
+                    "type": "first_blood_uncertain",
+                    "verified_visual": False,
+                    "uncertain": True,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+            elif assist_match["matched"]:
+                events.append({
+                    "type": "assist",
+                    "verified_visual": True,
+                    "uncertain": False,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+
+    # 2. Non-First-Blood kill / assist banners
+    elif not is_enemy_banner and (has_personal_kill_phrase or has_ally_kill):
+        if has_ally_kill:
+            # Another ally got the kill -> only include if Wanwan's portrait is verified in assist region
+            if assist_match["matched"]:
+                events.append({
+                    "type": "assist",
+                    "verified_visual": True,
+                    "uncertain": False,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+            elif assist_match["uncertain"]:
+                events.append({
+                    "type": "ownership_uncertain",
+                    "verified_visual": False,
+                    "uncertain": True,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+        else:
+            # Kill banner (Double/Triple/Maniac/Savage/You have slain/etc.)
+            if killer_match["matched"]:
+                events.append({
+                    "type": "personal_kill",
+                    "verified_visual": True,
+                    "uncertain": False,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+            elif assist_match["matched"]:
+                events.append({
+                    "type": "assist",
+                    "verified_visual": True,
+                    "uncertain": False,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+            elif killer_match["uncertain"]:
+                events.append({
+                    "type": "ownership_uncertain",
+                    "verified_visual": False,
+                    "uncertain": True,
+                    "killer_score": killer_match["score"],
+                    "assist_score": assist_match["score"],
+                    "text": cleaned_text[:120],
+                })
+
+    # 3. Objective banners (Turtle / Lord) — Wanwan participation checked in analyzer
+    if any(p in cleaned_text for p in banners_cfg["objective_turtle_phrases"]):
+        events.append({
+            "type": "objective_turtle",
+            "verified_visual": True,
+            "uncertain": False,
+            "text": cleaned_text[:120],
+        })
+    if any(p in cleaned_text for p in banners_cfg["objective_lord_phrases"]):
+        events.append({
+            "type": "objective_lord",
+            "verified_visual": True,
+            "uncertain": False,
+            "text": cleaned_text[:120],
+        })
+
+    return events
+
+
+def scan_banner_frame(
+    frame: np.ndarray,
+    portrait_matcher: Optional[WanwanPortraitMatcher] = None,
+) -> Dict[str, Any]:
+    """
+    Strictly visual MLBB notification banner & Wanwan portrait scanner on native-resolution crops.
+    Never uses audio, ally ring color, or generic assist edge density as ownership proof.
     """
     h, w = frame.shape[:2]
-    rois = [
-        frame[int(h * 0.06):int(h * 0.34), int(w * 0.14):int(w * 0.86)],
-    ]
-    portrait_cues = _detect_portrait_cues(frame)
+    roi = frame[int(h * 0.06) : int(h * 0.34), int(w * 0.14) : int(w * 0.86)]
+    banner_bar = _banner_bar_visible(frame)
 
     best_texts: List[str] = []
-    for roi in rois:
-        if roi.size == 0:
-            continue
+    if roi.size > 0:
         for v_idx, pre in enumerate(_preprocess_banner(roi)):
             psm = "6" if v_idx == 0 else "11"
             config = f"--oem 3 --psm {psm} -l eng"
@@ -112,62 +222,22 @@ def scan_banner_frame(frame: np.ndarray) -> Dict[str, Any]:
                 best_texts.append(cleaned)
 
     combined = " ".join(best_texts)
-    banners_cfg = WANWAN_KNOWLEDGE["banners"]
     events: List[Dict[str, Any]] = []
+    killer_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
+    assist_match: Dict[str, Any] = {"matched": False, "uncertain": False, "readable": False, "score": 0.0}
 
     if combined:
-        is_enemy_banner = any(p in combined for p in banners_cfg["enemy_ownership_phrases"])
-        has_player_owner = any(p in combined for p in banners_cfg["player_ownership_phrases"])
-        has_ally_kill = any(p in combined for p in banners_cfg["ally_kill_phrases"])
+        matcher = portrait_matcher if portrait_matcher is not None else _get_default_matcher()
+        killer_roi, assist_roi = crop_banner_portrait_regions(frame)
+        killer_match = matcher.match_region(killer_roi, scales=(32, 40, 48, 56))
+        assist_match = matcher.match_region(assist_roi, scales=(24, 32, 40, 48))
+        events = verify_banner_ownership(combined, killer_match, assist_match)
 
-        # 1. First Blood — strictly only if Wanwan gets it (visual ownership verified)
-        if any(p in combined for p in banners_cfg["first_blood_phrases"]):
-            if not is_enemy_banner and not has_ally_kill and (has_player_owner or portrait_cues["killer_is_ally_color"]):
-                events.append({
-                    "type": "first_blood_wanwan",
-                    "verified_visual": True,
-                    "text": combined[:120],
-                })
-
-        # 2. Personal kills (Double/Triple/Maniac/Savage/You have slain/etc.)
-        if not is_enemy_banner and not has_ally_kill:
-            for p in banners_cfg["personal_kill_phrases"]:
-                if p in combined:
-                    events.append({
-                        "type": "personal_kill",
-                        "verified_visual": True,
-                        "text": combined[:120],
-                    })
-                    break
-
-        # 3. Assist — strictly visual via ally-slain banner + assist portrait strip
-        if has_ally_kill and not is_enemy_banner and portrait_cues["assist_portraits_present"]:
-            events.append({
-                "type": "assist",
-                "verified_visual": True,
-                "text": combined[:120],
-            })
-
-        # 4. Objective banners (Turtle / Lord) — participation verified in analyzer against Wanwan combat
-        if any(p in combined for p in banners_cfg["objective_turtle_phrases"]):
-            events.append({
-                "type": "objective_turtle",
-                "verified_visual": True,
-                "text": combined[:120],
-            })
-        if any(p in combined for p in banners_cfg["objective_lord_phrases"]):
-            events.append({
-                "type": "objective_lord",
-                "verified_visual": True,
-                "text": combined[:120],
-            })
-
-    relevant_banner_visible = bool(events) or (
-        portrait_cues["banner_active"] and bool(combined) and len(combined) >= 4
-    )
+    relevant_banner_visible = bool(events) or (banner_bar and bool(combined) and len(combined) >= 4)
     return {
         "cleaned_text": combined,
         "banner_active": relevant_banner_visible,
-        "portrait_cues": portrait_cues,
+        "killer_match": killer_match,
+        "assist_match": assist_match,
         "events": events,
     }
