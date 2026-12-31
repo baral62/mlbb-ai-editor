@@ -36,31 +36,34 @@ export function formatBytes(bytes) {
 
 export const api = {
   getCapabilities: () => request('/capabilities'),
-  getProfiles: () => request('/profiles'),
+  getWanwanKnowledge: () => request('/knowledge/wanwan'),
   listVideos: () => request('/videos'),
   getVideo: (id) => request(`/videos/${id}`),
   deleteVideo: (id) => request(`/videos/${id}`, { method: 'DELETE' }),
   analyzeVideo: (id) => request(`/videos/${id}/analyze`, { method: 'POST' }),
-  updateSettings: (id, settings) => request(`/videos/${id}/settings`, { method: 'PUT', body: JSON.stringify(settings) }),
-  patchHighlight: (videoId, hlId, patch) => request(`/videos/${videoId}/highlights/${hlId}`, { method: 'PATCH', body: JSON.stringify(patch) }),
-  regenerateTimeline: (videoId, settings) => request(`/videos/${videoId}/timeline/regenerate`, { method: 'POST', body: JSON.stringify(settings) }),
-  saveTimeline: (videoId, clips, settings) => request(`/videos/${videoId}/timeline`, { method: 'PUT', body: JSON.stringify({ clips, settings }) }),
+  correctClip: (videoId, clipId, action, comment = '') =>
+    request(`/videos/${videoId}/clips/${clipId}/correct`, {
+      method: 'POST',
+      body: JSON.stringify({ action, comment }),
+    }),
+  approvePreviews: (videoId, approved = true) =>
+    request(`/videos/${videoId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    }),
+  saveTimeline: (videoId, clips, settings) =>
+    request(`/videos/${videoId}/timeline`, {
+      method: 'PUT',
+      body: JSON.stringify({ clips, settings }),
+    }),
   runQc: (videoId) => request(`/videos/${videoId}/qc`, { method: 'POST' }),
   startExport: (payload) => request('/exports', { method: 'POST', body: JSON.stringify(payload) }),
   listExports: (videoId) => request(videoId ? `/exports?video_id=${videoId}` : '/exports'),
   getJob: (jobId) => request(`/jobs/${jobId}`),
-  listBgm: () => request('/bgm'),
-  uploadBgm: (file) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    return request('/bgm/upload', { method: 'POST', body: fd });
-  },
-  uploadVideoWithProgress: (file, { mode, profile, autoAnalyze = true }, onProgress) =>
+  uploadVideoWithProgress: (file, { autoAnalyze = true } = {}, onProgress) =>
     new Promise((resolve, reject) => {
       const fd = new FormData();
       fd.append('file', file);
-      fd.append('mode', mode);
-      fd.append('profile', profile);
       fd.append('auto_analyze', String(autoAnalyze));
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${API_BASE}/videos/upload`);

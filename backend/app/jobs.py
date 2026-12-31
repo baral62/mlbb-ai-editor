@@ -10,9 +10,9 @@ from . import db
 from .analyzer import analyze_video_full
 from .editor import render_export
 from .qc import run_quality_control
-from .timeline import generate_story_timeline
+from .timeline import consolidate_clips
 
-_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mlbb-worker")
+_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlbb-worker")
 
 
 def submit_analysis_job(video_id: str) -> str:
@@ -32,13 +32,13 @@ def _run_analysis(job_id: str, video_id: str) -> None:
         def cb(pct: int, stage: str, msg: str) -> None:
             db.update_job(job_id, status="running", progress=pct, stage=stage, message=msg)
 
-        db.update_job(job_id, status="running", progress=2, stage="Starting", message="Initializing AI analysis pipeline...")
+        db.update_job(job_id, status="running", progress=2, stage="Starting", message="Initializing Wanwan POV analysis...")
         result = analyze_video_full(video_id, Path(video["stored_path"]), video["settings"], cb)
 
-        db.replace_highlights(video_id, result["highlights"])
-        timeline = generate_story_timeline(result["highlights"], result["metadata"], video["settings"])
+        merge_gap = float(video["settings"].get("merge_gap_seconds", 10.0))
+        timeline = consolidate_clips(result["raw_clips"], float(result["metadata"].get("duration") or 0.0), merge_gap_sec=merge_gap)
         db.save_timeline(video_id, timeline)
-        qc_report = run_quality_control(result["highlights"], timeline, result["metadata"], video["settings"])
+        qc_report = run_quality_control(timeline, result["metadata"], video["settings"])
 
         summary = {**result["summary"], "qc_preview": qc_report}
         db.update_video(
@@ -52,12 +52,10 @@ def _run_analysis(job_id: str, video_id: str) -> None:
             status="completed",
             progress=100,
             stage="Analysis complete",
-            message=f"Found {len(result['highlights'])} highlights and generated a {len(timeline)}-clip story timeline.",
+            message=f"Prepared {len(timeline)} numbered preview clip(s) for review.",
             result={
-                "highlight_count": len(result["highlights"]),
                 "timeline_count": len(timeline),
-                "detected_hero": result["metadata"].get("detected_hero"),
-                "suggested_profile": result["metadata"].get("suggested_profile"),
+                "detected_hero": "Wanwan",
                 "qc_score": qc_report["overall_score"],
             },
         )
@@ -79,20 +77,18 @@ def _run_export(job_id: str, video_id: str, export_req: Dict[str, Any]) -> None:
         video = db.get_video(video_id)
         if not video:
             raise ValueError("Video record not found.")
-        highlights = db.get_highlights(video_id)
         timeline = db.get_timeline(video_id)
         settings = export_req.get("settings") or video["settings"]
         if not timeline:
-            timeline = generate_story_timeline(highlights, video["metadata"], settings)
-            db.save_timeline(video_id, timeline)
+            raise ValueError("No timeline clips available for export.")
 
         def cb(pct: int, stage: str, msg: str) -> None:
             db.update_job(job_id, status="running", progress=pct, stage=stage, message=msg)
 
-        db.update_job(job_id, status="running", progress=5, stage="Preparing render", message="Configuring FFmpeg graph...")
+        db.update_job(job_id, status="running", progress=5, stage="Preparing render", message="Validating chronological clips...")
         export_info = render_export(
             video_id, Path(video["stored_path"]), video["metadata"],
-            highlights, timeline, settings, export_req, cb,
+            timeline, settings, export_req, cb,
         )
         export_info["job_id"] = job_id
         db.insert_export(export_info)
@@ -102,7 +98,11 @@ def _run_export(job_id: str, video_id: str, export_req: Dict[str, Any]) -> None:
             progress=100,
             stage="Export complete",
             message=f"Rendered {export_info['label']} ({export_info['width']}x{export_info['height']} @ {export_info['fps']} FPS).",
-            result={"export_id": export_info["id"], "download_url": export_info["download_url"], "qc_score": export_info["qc_report"]["overall_score"]},
+            result={
+                "export_id": export_info["id"],
+                "download_url": export_info["download_url"],
+                "qc_score": export_info["qc_report"]["overall_score"],
+            },
         )
     except Exception as exc:
         traceback.print_exc()

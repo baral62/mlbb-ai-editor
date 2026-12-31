@@ -1,79 +1,83 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 import cv2
 import numpy as np
 
 
 def compute_frame_metrics(prev_small: np.ndarray | None, curr_bgr: np.ndarray) -> Dict[str, Any]:
     """
-    Lightweight CPU-friendly OpenCV metrics on a downscaled frame:
+    Lightweight CPU-friendly OpenCV metrics on a 320x180 downscaled frame for Wanwan POV:
     - motion_score: normalized mean frame difference (0-1)
-    - flash_score: sudden luminance jump / warm kill-banner flash (0-1)
-    - red_gold_ratio: banner/skill-effect saturation cue (0-1)
-    - edge_density: UI/combat clutter density
-    - hard_cut: True if frame differs sharply (used to detect already-edited videos)
-    - hook_streak: experimental heuristic score for elongated straight projectile/chain motion
+    - flash_score: sudden luminance jump / skill burst (0-1)
+    - red_gold_ratio / cyan_energy: skill & weakness/crossbow FX saturation cues
+    - combat_intensity: distinguishes enemy hero fights & Tiger Pace jumps from roaming/farming
+    - jump_dx, jump_dy: dominant gameplay motion vector (Tiger Pace jump direction proxy)
+    - wanwan_cx, wanwan_cy: normalized active focus position (0-1)
+    - env_hist: compact 8-bin hue histogram of the map environment for transition matching
     """
     small = cv2.resize(curr_bgr, (320, 180), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
 
-    # Edge density
-    edges = cv2.Canny(gray, 80, 180)
+    # Playfield ROI (exclude top announcer/score HUD and bottom skill/joystick HUD)
+    play_hsv = hsv[26:152, 20:300]
+    play_gray = gray[26:152, 20:300]
+
+    edges = cv2.Canny(play_gray, 80, 180)
     edge_density = float(np.mean(edges > 0))
 
-    # Warm red/gold banner or combat effect intensity in central area
-    sat = hsv[:, :, 1]
-    val = hsv[:, :, 2]
-    hue = hsv[:, :, 0]
-    warm_mask = (((hue < 28) | (hue > 162)) & (sat > 110) & (val > 120))
-    cyan_mask = ((hue >= 80) & (hue <= 108) & (sat > 110) & (val > 150))
+    hue = play_hsv[:, :, 0]
+    sat = play_hsv[:, :, 1]
+    val = play_hsv[:, :, 2]
+
+    # Warm gold/red/orange FX (Swallow's Path, weakness procs, enemy HP bars, Crossbow of Tang)
+    warm_mask = (((hue < 28) | (hue > 162)) & (sat > 115) & (val > 125))
+    # Bright cyan/teal FX (Tiger Pace jumps, Needles in Flowers, skill trails)
+    cyan_mask = ((hue >= 78) & (hue <= 110) & (sat > 110) & (val > 145))
     red_gold_ratio = float(np.mean(warm_mask))
     cyan_energy = float(np.mean(cyan_mask))
 
+    # Compact 8-bin environment hue histogram (for smooth export transition matching)
+    hist = cv2.calcHist([play_hsv], [0], None, [8], [0, 180]).flatten()
+    hist_sum = float(np.sum(hist)) or 1.0
+    env_hist = [round(float(x) / hist_sum, 4) for x in hist]
+
     motion_score = 0.0
     flash_score = 0.0
-    hard_cut = False
-    hook_streak = 0.0
-    displacement = 0.0
+    jump_dx = 0.0
+    jump_dy = 0.0
+    wanwan_cx = 0.5
+    wanwan_cy = 0.5
 
     if prev_small is not None:
-        prev_gray = cv2.cvtColor(prev_small, cv2.COLOR_BGR2GRAY)
-        diff = cv2.absdiff(prev_gray, gray)
+        prev_play = cv2.cvtColor(prev_small[26:152, 20:300], cv2.COLOR_BGR2GRAY)
+        diff = cv2.absdiff(prev_play, play_gray)
         mean_diff = float(np.mean(diff))
-        motion_score = min(1.0, mean_diff / 48.0)
+        motion_score = min(1.0, mean_diff / 44.0)
 
-        # Sudden hard cut / transition detector
-        if mean_diff > 58.0:
-            hard_cut = True
+        lum_jump = abs(float(np.mean(play_gray)) - float(np.mean(prev_play)))
+        flash_score = min(1.0, lum_jump / 40.0)
 
-        # Luminance jump (kill flash / ult explosion / edit flash)
-        lum_jump = abs(float(np.mean(gray)) - float(np.mean(prev_gray)))
-        flash_score = min(1.0, lum_jump / 45.0)
+        # Active motion centroid (proxy for Wanwan/fight focus & jump direction)
+        active = (diff > 32).astype(np.uint8)
+        m = cv2.moments(active)
+        if m["m00"] > 120:
+            ph, pw = active.shape[:2]
+            cx = float(m["m10"] / m["m00"]) / max(1.0, float(pw))
+            cy = float(m["m01"] / m["m00"]) / max(1.0, float(ph))
+            wanwan_cx = round(cx, 3)
+            wanwan_cy = round(cy, 3)
+            jump_dx = round(cx - 0.5, 3)
+            jump_dy = round(cy - 0.5, 3)
 
-        # Experimental projectile/hook trajectory heuristic:
-        # Mask out top announcer banner & bottom HUD bar so banner borders don't trigger false hooks
-        _, m_mask = cv2.threshold(diff, 34, 255, cv2.THRESH_BINARY)
-        mh = m_mask.shape[0]
-        m_mask[: int(mh * 0.38), :] = 0
-        m_mask[int(mh * 0.84) :, :] = 0
-        lines = cv2.HoughLinesP(m_mask, 1, np.pi / 180, threshold=48, minLineLength=50, maxLineGap=10)
-        if lines is not None and len(lines) > 0:
-            lengths = []
-            for ln in np.reshape(lines, (-1, 4))[:16]:
-                x1, y1, x2, y2 = ln
-                lengths.append(float(np.hypot(x2 - x1, y2 - y1)))
-            max_len = max(lengths)
-            if 55 <= max_len <= 220:
-                hook_streak = min(1.0, (max_len - 50.0) / 100.0)
-                if cyan_energy > 0.012:
-                    hook_streak = min(1.0, hook_streak + 0.18)
-
-        # Rough foreground centroid shift between frames (enemy displacement proxy)
-        moments_prev = cv2.moments((diff > 45).astype(np.uint8))
-        if moments_prev["m00"] > 250:
-            displacement = min(1.0, float(moments_prev["m00"]) / 14000.0)
+    # Hero combat has bursty skill FX + flashes + directional motion;
+    # roaming has steady low-FX motion; ordinary minion farming has low FX & low flash.
+    fx_energy = min(1.0, (red_gold_ratio * 6.5) + (cyan_energy * 8.0))
+    combat_intensity = min(
+        1.0,
+        motion_score * 0.42 + flash_score * 0.25 + fx_energy * 0.33,
+    )
 
     return {
         "small": small,
@@ -82,44 +86,40 @@ def compute_frame_metrics(prev_small: np.ndarray | None, curr_bgr: np.ndarray) -
         "red_gold_ratio": round(red_gold_ratio, 4),
         "cyan_energy": round(cyan_energy, 4),
         "edge_density": round(edge_density, 4),
-        "hard_cut": hard_cut,
-        "hook_streak": round(hook_streak, 4),
-        "displacement": round(displacement, 4),
-        "luma": round(float(np.mean(gray)), 2),
+        "combat_intensity": round(combat_intensity, 4),
+        "jump_dx": jump_dx,
+        "jump_dy": jump_dy,
+        "wanwan_cx": wanwan_cx,
+        "wanwan_cy": wanwan_cy,
+        "env_hist": env_hist,
     }
 
 
-def detect_idle_segments(samples: List[Dict[str, Any]], threshold: float = 0.09, min_duration: float = 8.0) -> List[Tuple[float, float]]:
-    """Find long boring/idle intervals with low motion and no combat intensity."""
-    idle: List[Tuple[float, float]] = []
-    start: float | None = None
-    last_t = 0.0
-    for s in samples:
-        t = s["t"]
-        energy = s["motion_score"] * 0.65 + s["flash_score"] * 0.35
-        if energy < threshold:
-            if start is None:
-                start = t
-        else:
-            if start is not None and (t - start) >= min_duration:
-                idle.append((round(start, 2), round(t, 2)))
-            start = None
-        last_t = t
-    if start is not None and (last_t - start) >= min_duration:
-        idle.append((round(start, 2), round(last_t, 2)))
-    return idle
-
-
-def estimate_already_edited(samples: List[Dict[str, Any]], duration: float) -> float:
+def compute_signature_similarity(sig_a: Dict[str, Any], sig_b: Dict[str, Any]) -> float:
     """
-    Estimate likelihood (0..1) that an uploaded clip was already edited
-    (frequent hard cuts, flashes, or rapid transitions).
+    Score visual continuity (0..1) between clip A's exit and clip B's entry
+    based on Wanwan's jump direction, screen position, and map environment.
     """
-    if not samples or duration <= 0:
-        return 0.0
-    hard_cuts = sum(1 for s in samples if s.get("hard_cut"))
-    flash_spikes = sum(1 for s in samples if s.get("flash_score", 0) > 0.55)
-    cuts_per_min = hard_cuts / max(0.25, duration / 60.0)
-    flashes_per_min = flash_spikes / max(0.25, duration / 60.0)
-    score = min(1.0, (cuts_per_min / 14.0) * 0.65 + (flashes_per_min / 12.0) * 0.35)
-    return round(score, 2)
+    if not sig_a or not sig_b:
+        return 0.5
+
+    # 1. Jump direction alignment
+    dx_a, dy_a = float(sig_a.get("jump_dx", 0.0)), float(sig_a.get("jump_dy", 0.0))
+    dx_b, dy_b = float(sig_b.get("jump_dx", 0.0)), float(sig_b.get("jump_dy", 0.0))
+    dir_dist = min(1.0, float(np.hypot(dx_a - dx_b, dy_a - dy_b)))
+    dir_sim = 1.0 - dir_dist
+
+    # 2. Screen position proximity
+    cx_a, cy_a = float(sig_a.get("wanwan_cx", 0.5)), float(sig_a.get("wanwan_cy", 0.5))
+    cx_b, cy_b = float(sig_b.get("wanwan_cx", 0.5)), float(sig_b.get("wanwan_cy", 0.5))
+    pos_sim = 1.0 - min(1.0, float(np.hypot(cx_a - cx_b, cy_a - cy_b)))
+
+    # 3. Environment histogram intersection
+    ha: List[float] = sig_a.get("env_hist") or []
+    hb: List[float] = sig_b.get("env_hist") or []
+    if len(ha) == len(hb) and ha:
+        env_sim = float(sum(min(x, y) for x, y in zip(ha, hb)))
+    else:
+        env_sim = 0.5
+
+    return round(max(0.0, min(1.0, dir_sim * 0.35 + pos_sim * 0.30 + env_sim * 0.35)), 4)

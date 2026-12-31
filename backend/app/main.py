@@ -1,52 +1,56 @@
 from __future__ import annotations
 
-import os
-import shutil
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import db
+from .analyzer import cache_path_for_video, load_cached_samples
 from .config import (
     BASE_DIR,
-    BGM_DIR,
     MAX_UPLOAD_BYTES,
-    SUPPORTED_BGM_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
     THUMB_DIR,
     UPLOAD_DIR,
     probe_capabilities,
 )
 from .jobs import submit_analysis_job, submit_export_job
-from .models import EditSettings, ExportRequest, HighlightPatchRequest, TimelineUpdateRequest
-from .profiles import HERO_ROSTER, PROFILES
+from .models import (
+    ApprovePreviewsRequest,
+    ClipCorrectionRequest,
+    EditSettings,
+    ExportRequest,
+    TimelineUpdateRequest,
+)
 from .qc import run_quality_control
-from .sfx import ensure_sfx_assets
-from .timeline import generate_story_timeline
+from .timeline import apply_selective_correction, consolidate_clips
 from .video_utils import probe_video
+from .wanwan_knowledge import get_wanwan_knowledge
 
-db.init_db()
-ensure_sfx_assets()
-
-app = FastAPI(title="MLBB AI Auto Editor API", version="0.1.0")
+app = FastAPI(title="MLBB Wanwan POV AI Auto Editor", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+@app.on_event("startup")
+def _startup() -> None:
+    db.init_db()
+
+
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
-    return {"status": "ok", "service": "mlbb-ai-auto-editor"}
+    return {"status": "ok", "service": "mlbb-wanwan-pov-editor"}
 
 
 @app.get("/api/capabilities")
@@ -54,43 +58,17 @@ def capabilities() -> Dict[str, Any]:
     return probe_capabilities()
 
 
-@app.get("/api/profiles")
-def get_profiles() -> Dict[str, Any]:
-    return {"profiles": list(PROFILES.values()), "heroes": HERO_ROSTER}
-
-
-@app.get("/api/bgm")
-def list_bgm() -> Dict[str, Any]:
-    files = sorted(p.name for p in BGM_DIR.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_BGM_EXTENSIONS)
-    return {"files": files}
-
-
-@app.post("/api/bgm/upload")
-async def upload_bgm(file: UploadFile = File(...)) -> Dict[str, Any]:
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in SUPPORTED_BGM_EXTENSIONS:
-        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{ext}'. Use MP3, WAV, M4A, OGG, or AAC.")
-    safe_name = f"{uuid.uuid4().hex[:6]}_{Path(file.filename or 'bgm.mp3').name}"
-    dest = BGM_DIR / safe_name
-    size = 0
-    with open(dest, "wb") as out:
-        while chunk := await file.read(1024 * 1024):
-            size += len(chunk)
-            if size > 50 * 1024 * 1024:
-                dest.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail="BGM file exceeds 50 MB limit.")
-            out.write(chunk)
-    return {"filename": safe_name, "size_bytes": size}
+@app.get("/api/knowledge/wanwan")
+def wanwan_knowledge() -> Dict[str, Any]:
+    return get_wanwan_knowledge()
 
 
 @app.post("/api/videos/upload")
 async def upload_video(
     file: UploadFile = File(...),
-    mode: str = Form("automatic"),
-    profile: str = Form("auto"),
     auto_analyze: bool = Form(True),
 ) -> Dict[str, Any]:
-    orig_name = file.filename or "gameplay.mp4"
+    orig_name = file.filename or "wanwan_match.mp4"
     ext = Path(orig_name).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
@@ -114,6 +92,7 @@ async def upload_video(
         if total_bytes < 1024:
             raise ValueError("Uploaded file is empty or corrupted.")
         metadata = probe_video(stored_path)
+        metadata["detected_hero"] = "Wanwan"
     except HTTPException:
         stored_path.unlink(missing_ok=True)
         raise
@@ -121,7 +100,7 @@ async def upload_video(
         stored_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Invalid video file: {exc}")
 
-    settings = EditSettings(mode=mode, profile=profile).model_dump()
+    settings = EditSettings().model_dump()
     db.insert_video(video_id, orig_name, str(stored_path), ext, metadata, settings)
 
     job_id = None
@@ -148,15 +127,13 @@ def get_video_detail(video_id: str) -> Dict[str, Any]:
     v = db.get_video(video_id)
     if not v:
         raise HTTPException(status_code=404, detail="Video not found.")
-    highlights = db.get_highlights(video_id)
     timeline = db.get_timeline(video_id)
     jobs = db.list_jobs_for_video(video_id)
     exports = db.list_exports(video_id)
-    qc = run_quality_control(highlights, timeline, v["metadata"], v["settings"]) if timeline else None
+    qc = run_quality_control(timeline, v["metadata"], v["settings"]) if timeline else None
     v["stream_url"] = f"/api/videos/{video_id}/stream"
     return {
         "video": v,
-        "highlights": highlights,
         "timeline": timeline,
         "jobs": jobs,
         "exports": exports,
@@ -172,6 +149,7 @@ def delete_video(video_id: str) -> Dict[str, Any]:
     p = Path(v["stored_path"])
     if p.exists():
         p.unlink(missing_ok=True)
+    cache_path_for_video(video_id).unlink(missing_ok=True)
     for exp in db.list_exports(video_id):
         ep = Path(exp["file_path"])
         if ep.exists():
@@ -190,37 +168,64 @@ def trigger_analyze(video_id: str) -> Dict[str, Any]:
     return {"job_id": job_id, "video_id": video_id}
 
 
-@app.put("/api/videos/{video_id}/settings")
-def update_settings(video_id: str, settings: EditSettings) -> Dict[str, Any]:
+@app.post("/api/videos/{video_id}/clips/{clip_id}/correct")
+def correct_clip(video_id: str, clip_id: str, body: ClipCorrectionRequest) -> Dict[str, Any]:
+    """
+    Selective clip correction:
+    - Reprocesses only the selected clip and directly affected neighboring clips.
+    - Preserves unrelated clips and cached analysis.
+    - Reapplies consolidation, strict chronological order, and duplicate validation.
+    """
     v = db.get_video(video_id)
     if not v:
         raise HTTPException(status_code=404, detail="Video not found.")
-    s_dict = settings.model_dump()
-    db.update_video(video_id, settings=s_dict)
-    return {"settings": s_dict}
+    timeline = db.get_timeline(video_id)
+    duration = float(v["metadata"].get("duration") or 0.0)
+    merge_gap = float(v["settings"].get("merge_gap_seconds", 10.0))
+    cached = load_cached_samples(video_id)
+
+    try:
+        res = apply_selective_correction(
+            clips=timeline,
+            clip_id=clip_id,
+            action=body.action,
+            comment=body.comment,
+            cached_samples=cached,
+            duration=duration,
+            merge_gap_sec=merge_gap,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    new_timeline = res["clips"]
+    db.save_timeline(video_id, new_timeline)
+
+    # Reset approval when clips are modified so user reviews before export
+    settings = dict(v["settings"])
+    if body.action in ("regenerate", "remove", "restore"):
+        settings["previews_approved"] = False
+        db.update_video(video_id, settings=settings)
+
+    qc = run_quality_control(new_timeline, v["metadata"], settings)
+    return {
+        "timeline": new_timeline,
+        "reprocessed_clip_ids": res["reprocessed_clip_ids"],
+        "previews_approved": settings.get("previews_approved", False),
+        "qc_report": qc,
+    }
 
 
-@app.patch("/api/videos/{video_id}/highlights/{highlight_id}")
-def update_highlight(video_id: str, highlight_id: str, patch: HighlightPatchRequest) -> Dict[str, Any]:
-    updated = db.patch_highlight(video_id, highlight_id, patch.model_dump(exclude_unset=True))
-    if not updated:
-        raise HTTPException(status_code=404, detail="Highlight not found.")
-    return {"highlight": updated}
-
-
-@app.post("/api/videos/{video_id}/timeline/regenerate")
-def regenerate_timeline(video_id: str, settings: Optional[EditSettings] = None) -> Dict[str, Any]:
+@app.post("/api/videos/{video_id}/approve")
+def approve_previews(video_id: str, body: ApprovePreviewsRequest) -> Dict[str, Any]:
     v = db.get_video(video_id)
     if not v:
         raise HTTPException(status_code=404, detail="Video not found.")
-    s_dict = settings.model_dump() if settings else v["settings"]
-    if settings:
-        db.update_video(video_id, settings=s_dict)
-    highlights = db.get_highlights(video_id)
-    timeline = generate_story_timeline(highlights, v["metadata"], s_dict)
-    db.save_timeline(video_id, timeline)
-    qc = run_quality_control(highlights, timeline, v["metadata"], s_dict)
-    return {"timeline": timeline, "qc_report": qc}
+    settings = dict(v["settings"])
+    settings["previews_approved"] = bool(body.approved)
+    db.update_video(video_id, settings=settings)
+    return {"video_id": video_id, "previews_approved": settings["previews_approved"]}
 
 
 @app.put("/api/videos/{video_id}/timeline")
@@ -231,9 +236,11 @@ def save_timeline(video_id: str, body: TimelineUpdateRequest) -> Dict[str, Any]:
     s_dict = body.settings.model_dump() if body.settings else v["settings"]
     if body.settings:
         db.update_video(video_id, settings=s_dict)
-    clips = [c.model_dump() for c in body.clips]
+    duration = float(v["metadata"].get("duration") or 0.0)
+    merge_gap = float(s_dict.get("merge_gap_seconds", 10.0))
+    clips = consolidate_clips([c.model_dump() for c in body.clips], duration, merge_gap_sec=merge_gap)
     db.save_timeline(video_id, clips)
-    qc = run_quality_control(db.get_highlights(video_id), clips, v["metadata"], s_dict)
+    qc = run_quality_control(clips, v["metadata"], s_dict)
     return {"timeline": clips, "qc_report": qc}
 
 
@@ -242,7 +249,7 @@ def check_qc(video_id: str) -> Dict[str, Any]:
     v = db.get_video(video_id)
     if not v:
         raise HTTPException(status_code=404, detail="Video not found.")
-    qc = run_quality_control(db.get_highlights(video_id), db.get_timeline(video_id), v["metadata"], v["settings"])
+    qc = run_quality_control(db.get_timeline(video_id), v["metadata"], v["settings"])
     return {"qc_report": qc}
 
 
@@ -251,10 +258,15 @@ def start_export(req: ExportRequest) -> Dict[str, Any]:
     v = db.get_video(req.video_id)
     if not v:
         raise HTTPException(status_code=404, detail="Video not found.")
-    req_dict = req.model_dump()
+    settings = req.settings.model_dump() if req.settings else v["settings"]
+    if not settings.get("previews_approved", False):
+        raise HTTPException(
+            status_code=400,
+            detail="Please review and approve the numbered previews before exporting.",
+        )
     if req.settings:
-        db.update_video(req.video_id, settings=req.settings.model_dump())
-    job_id = submit_export_job(req.video_id, req_dict)
+        db.update_video(req.video_id, settings=settings)
+    job_id = submit_export_job(req.video_id, req.model_dump())
     return {"job_id": job_id, "video_id": req.video_id, "preset": req.preset}
 
 
@@ -271,8 +283,7 @@ def download_export(export_id: str):
     path = Path(exp["file_path"])
     if not path.exists():
         raise HTTPException(status_code=404, detail="Export file missing from disk.")
-    media = "application/zip" if path.suffix == ".zip" else "video/mp4"
-    return FileResponse(path, media_type=media, filename=path.name)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -281,15 +292,6 @@ def get_job_status(job_id: str) -> Dict[str, Any]:
     if not j:
         raise HTTPException(status_code=404, detail="Job not found.")
     return j
-
-
-@app.get("/api/thumbnails/{filename}")
-def get_thumbnail(filename: str):
-    safe = Path(filename).name
-    p = THUMB_DIR / safe
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="Thumbnail not found.")
-    return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/videos/{video_id}/stream")
@@ -334,12 +336,11 @@ def stream_video(video_id: str, request: Request):
 
         if end < start:
             raise ValueError()
-
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=416,
             detail="Invalid byte range",
-            headers={"Content-Range": f"bytes */{file_size}"}
+            headers={"Content-Range": f"bytes */{file_size}"},
         )
 
     chunk_size = end - start + 1

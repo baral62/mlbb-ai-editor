@@ -1,19 +1,10 @@
 import React, { useRef, useState } from 'react';
-import { Upload, Film, ShieldCheck, AlertCircle, Cpu, Sparkles } from 'lucide-react';
+import { AlertCircle, Film, Sparkles, Upload } from 'lucide-react';
 import { api, formatBytes } from '../api';
 
-const MODES = [
-  { id: 'automatic', title: 'Automatic', desc: 'AI analyzes, ranks, edits and builds the full story timeline.' },
-  { id: 'review', title: 'Review', desc: 'AI builds a draft timeline for your approval before export.' },
-  { id: 'manual', title: 'Manual', desc: 'Inspect highlights and hand-tune clips, trims and effects.' },
-];
-
-export default function UploadScreen({ profiles, capabilities, onUploaded }) {
-  const fileRef = useRef(null);
+export default function UploadScreen({ capabilities, onUploaded }) {
+  const inputRef = useRef(null);
   const [selectedFile, setSelectedFile] = useState(null);
-  const [mode, setMode] = useState('automatic');
-  const [profile, setProfile] = useState('auto');
-  const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [error, setError] = useState('');
@@ -21,15 +12,10 @@ export default function UploadScreen({ profiles, capabilities, onUploaded }) {
   const handleFile = (file) => {
     setError('');
     if (!file) return;
-    const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
-    if (!['.mp4', '.mov', '.mkv'].includes(ext)) {
-      setError(`Unsupported format "${ext || 'unknown'}". Please pick an MP4, MOV, or MKV video from your gallery.`);
-      return;
-    }
     setSelectedFile(file);
   };
 
-  const startUpload = async () => {
+  const handleStart = async () => {
     if (!selectedFile) return;
     setUploading(true);
     setUploadPct(0);
@@ -37,169 +23,83 @@ export default function UploadScreen({ profiles, capabilities, onUploaded }) {
     try {
       const res = await api.uploadVideoWithProgress(
         selectedFile,
-        { mode, profile, autoAnalyze: true },
-        (pct) => setUploadPct(pct),
+        { autoAnalyze: true },
+        (pct) => setUploadPct(pct)
       );
-      setSelectedFile(null);
       onUploaded(res);
     } catch (err) {
-      setError(err.message || 'Upload failed.');
-    } finally {
+      setError(err.message);
       setUploading(false);
     }
   };
 
   return (
-    <div className="stack-lg">
-      <div className="page-header">
-        <div>
-          <h1>Upload Gameplay</h1>
-          <p>
-            Select a raw or previously edited Mobile Legends recording (MP4, MOV, MKV).
-            Works directly from your phone gallery—no laptop required.
-          </p>
-        </div>
-      </div>
-
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {error && (
-        <div className="alert alert-err" role="alert">
+        <div className="card" style={{ borderColor: 'var(--accent-red)', display: 'flex', gap: 10, alignItems: 'flex-start' }}>
           <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
           <span>{error}</span>
         </div>
       )}
 
-      <div className="surface stack-md">
+      <div
+        className="card"
+        onClick={() => !uploading && inputRef.current?.click()}
+        style={{
+          textAlign: 'center',
+          padding: 28,
+          cursor: uploading ? 'default' : 'pointer',
+          borderStyle: 'dashed',
+        }}
+      >
         <input
-          id="video-file-input"
-          ref={fileRef}
+          ref={inputRef}
           type="file"
-          accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"
+          accept=".mp4,.mov,.mkv,video/*"
           style={{ display: 'none' }}
           onChange={(e) => handleFile(e.target.files?.[0])}
         />
-        <div
-          id="upload-dropzone"
-          className={`dropzone ${dragging ? 'dragging' : ''}`}
-          role="button"
-          tabIndex={0}
-          onClick={() => !uploading && fileRef.current?.click()}
-          onKeyDown={(e) => e.key === 'Enter' && !uploading && fileRef.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragging(false);
-            handleFile(e.dataTransfer.files?.[0]);
-          }}
-        >
-          <div className="dropzone-icon">
-            {selectedFile ? <Film size={28} /> : <Upload size={28} />}
-          </div>
-          {selectedFile ? (
-            <>
-              <h3>{selectedFile.name}</h3>
-              <p className="mono">{formatBytes(selectedFile.size)} · Ready to analyze</p>
-              <span className="badge badge-gold">Tap to change file</span>
-            </>
-          ) : (
-            <>
-              <h3>Tap to choose from mobile gallery</h3>
-              <p>Supports MP4, MOV & MKV · Chunked analysis handles 10–30 min matches</p>
-              <span className="badge">Max {capabilities?.max_upload_mb || 1500} MB</span>
-            </>
-          )}
+        <div style={{ marginBottom: 10 }}>
+          {selectedFile ? <Film size={28} /> : <Upload size={28} />}
         </div>
-
-        {uploading && (
-          <div className="stack-sm">
-            <div className="row-between">
-              <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>Uploading video...</span>
-              <span className="mono" style={{ color: 'var(--accent-gold)' }}>{uploadPct}%</span>
-            </div>
-            <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${uploadPct}%` }} />
-            </div>
-          </div>
+        {selectedFile ? (
+          <>
+            <h3 style={{ margin: '0 0 6px' }}>{selectedFile.name}</h3>
+            <p className="mono" style={{ margin: 0, opacity: 0.8 }}>
+              {formatBytes(selectedFile.size)} · Ready for Wanwan POV analysis
+            </p>
+          </>
+        ) : (
+          <>
+            <h3 style={{ margin: '0 0 6px' }}>Select Raw Wanwan Full-Match Gameplay</h3>
+            <p style={{ margin: '0 0 10px', opacity: 0.8 }}>MP4, MOV, or MKV</p>
+            <span className="badge">Max {capabilities?.max_upload_mb || 2048} MB</span>
+          </>
         )}
       </div>
 
-      <div className="surface stack-md">
-        <div>
-          <h2>1. AI Editing Mode</h2>
-          <p style={{ fontSize: '0.84rem', marginTop: 2 }}>You can switch modes or fine-tune any clip later without re-analyzing.</p>
-        </div>
-        <div className="option-grid cols-3">
-          {MODES.map((m) => (
-            <button
-              key={m.id}
-              id={`mode-${m.id}`}
-              type="button"
-              className={`option-card ${mode === m.id ? 'selected' : ''}`}
-              onClick={() => setMode(m.id)}
-            >
-              <span className="option-card-title">{m.title}</span>
-              <span className="option-card-desc">{m.desc}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="surface stack-md">
-        <div>
-          <h2>2. Hero Editing Profile</h2>
-          <p style={{ fontSize: '0.84rem', marginTop: 2 }}>Weights highlight excitement, replay triggers, and pacing to fit your hero.</p>
-        </div>
-        <div className="option-grid cols-2">
-          <button
-            id="profile-auto"
-            type="button"
-            className={`option-card ${profile === 'auto' ? 'selected' : ''}`}
-            onClick={() => setProfile('auto')}
-          >
-            <span className="option-card-title">Auto-Detect (Recommended)</span>
-            <span className="option-card-desc">Scans hero banners & play style to recommend the best profile.</span>
-          </button>
-          {profiles.map((p) => (
-            <button
-              key={p.id}
-              id={`profile-${p.id}`}
-              type="button"
-              className={`option-card ${profile === p.id ? 'selected' : ''}`}
-              onClick={() => setProfile(p.id)}
-            >
-              <span className="option-card-title">{p.name}</span>
-              <span className="option-card-desc">{p.tagline}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <button
-        id="start-upload-btn"
-        type="button"
-        className="btn btn-primary btn-block"
-        disabled={!selectedFile || uploading}
-        onClick={startUpload}
-      >
-        <Sparkles size={18} />
-        {uploading ? `Uploading (${uploadPct}%)...` : 'Upload & Start Full AI Analysis'}
-      </button>
-
-      {capabilities && (
-        <div className="surface-elevated row-between">
-          <div className="row" style={{ gap: 10 }}>
-            <Cpu size={18} color="var(--accent-cyan)" />
-            <div style={{ fontSize: '0.82rem' }}>
-              <strong style={{ color: 'var(--text-primary)' }}>Active Engine:</strong>{' '}
-              FFmpeg · OpenCV · {capabilities.ocr_engine} · {capabilities.audio_stt_engine}
-            </div>
+      {uploading && (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+            <span>Uploading video...</span>
+            <span className="mono">{uploadPct}%</span>
           </div>
-          <span className={`badge ${capabilities.gpu_available ? 'badge-ok' : 'badge-warn'}`}>
-            <ShieldCheck size={13} />
-            {capabilities.gpu_available ? 'GPU Ready' : `CPU Mode (${capabilities.cpu_cores} cores)`}
-          </span>
+          <div style={{ height: 8, borderRadius: 99, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
+            <div style={{ width: `${uploadPct}%`, height: '100%', background: 'var(--accent-cyan)' }} />
+          </div>
         </div>
       )}
+
+      <button
+        type="button"
+        className="btn btn-primary"
+        disabled={!selectedFile || uploading}
+        onClick={handleStart}
+        style={{ justifyContent: 'center', padding: '12px 18px', fontSize: 15 }}
+      >
+        <Sparkles size={18} />
+        {uploading ? 'Uploading...' : 'Upload & Analyze Wanwan Match'}
+      </button>
     </div>
   );
 }

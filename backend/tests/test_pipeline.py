@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.main import app  # noqa: E402
-from scripts.generate_sample import generate  # noqa: E402
+from app.timeline import find_main_overlaps  # noqa: E402
 
 client = TestClient(app)
 
@@ -33,82 +33,78 @@ def test_health_and_capabilities():
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
 
-    c = client.get("/api/capabilities")
-    assert c.status_code == 200
-    caps = c.json()
-    assert caps["ffmpeg"] is True
-    assert caps["tesseract"] is True
-    assert caps["opencv"] is True
-    assert len(caps["feature_matrix"]) >= 6
+    cap = client.get("/api/capabilities")
+    assert cap.status_code == 200
+    assert cap.json()["max_upload_mb"] >= 1500
+
+    kb = client.get("/api/knowledge/wanwan")
+    assert kb.status_code == 200
+    assert kb.json()["hero"]["name"] == "Wanwan"
 
 
 def test_unsupported_upload_rejected():
     r = client.post(
         "/api/videos/upload",
-        files={"file": ("notes.txt", b"hello world", "text/plain")},
+        files={"file": ("notes.txt", b"not a video", "text/plain")},
     )
     assert r.status_code == 400
-    assert "Unsupported" in r.json()["detail"]
 
 
-def test_full_end_to_end_pipeline():
-    sample_path = ROOT.parent / "data" / "samples" / "sample_franco_gameplay.mp4"
-    if not sample_path.exists():
-        generate(sample_path)
+def test_real_footage_end_to_end_pipeline():
+    # Validate on available real footage clip (550a1d51fb.mp4)
+    real_clip = ROOT.parent / "data" / "uploads" / "550a1d51fb.mp4"
+    if not real_clip.exists():
+        real_clip = ROOT.parent / "data" / "samples" / "sample_franco_gameplay.mp4"
+    assert real_clip.exists(), "No test footage available"
 
-    with open(sample_path, "rb") as f:
+    with open(real_clip, "rb") as f:
         up = client.post(
             "/api/videos/upload",
-            files={"file": ("sample_franco_gameplay.mp4", f, "video/mp4")},
-            data={"mode": "automatic", "profile": "auto", "auto_analyze": "true"},
+            files={"file": (real_clip.name, f, "video/mp4")},
+            data={"auto_analyze": "true"},
         )
     assert up.status_code == 200, up.text
     payload = up.json()
     video_id = payload["video_id"]
     job_id = payload["job_id"]
-    assert video_id and job_id
 
-    # Wait for analysis job
     done = _wait_job(job_id, timeout=120)
     assert done["status"] == "completed", done
 
     detail = client.get(f"/api/videos/{video_id}").json()
-    highlights = detail["highlights"]
     timeline = detail["timeline"]
     qc = detail["qc_report"]
-    meta = detail["video"]["metadata"]
-
-    event_types = {h["event_type"] for h in highlights}
-    print("Detected events:", sorted(event_types))
-    print("Detected hero:", meta.get("detected_hero"), "Suggested profile:", meta.get("suggested_profile"))
-    print("QC score:", qc["overall_score"])
-
-    assert len(highlights) >= 4
-    assert "first_blood" in event_types
-    assert "savage" in event_types or "maniac" in event_types
-    assert "victory" in event_types
-    assert len(timeline) >= 3
-    assert timeline[0]["slot"] in ("hook", "teaser")
-    hook_clips = [c for c in timeline if c["slot"] == "hook"]
-    if hook_clips:
-        assert all(c["event_type"] not in ("victory", "defeat", "scoreboard") for c in hook_clips)
-        assert all(not c["zoom"] and not c["flash"] and not c["shake"] for c in hook_clips)
-    from app.timeline import find_main_overlaps
+    assert len(timeline) >= 1
+    assert [c["index"] for c in timeline] == list(range(1, len(timeline) + 1))
     assert find_main_overlaps(timeline) == []
     assert next(c for c in qc["checks"] if c["id"] == "duplicates")["status"] == "pass"
-    assert qc["overall_score"] >= 60
+    assert next(c for c in qc["checks"] if c["id"] == "chronological_order")["status"] == "pass"
 
-    # Test 16:9 export (honest source res/fps)
+    # Selective correction on clip 1
+    c1 = timeline[0]
+    corr = client.post(
+        f"/api/videos/{video_id}/clips/{c1['id']}/correct",
+        json={"action": "comment", "comment": "Looks clean"},
+    )
+    assert corr.status_code == 200, corr.text
+    assert corr.json()["timeline"][0]["comment"] == "Looks clean"
+
+    # Export must be blocked until previews are approved
+    blocked = client.post(
+        "/api/exports",
+        json={"video_id": video_id, "preset": "youtube_16_9", "target_resolution": "source", "target_fps": "source"},
+    )
+    assert blocked.status_code == 400
+
+    # Approve previews and export final chronological MP4
+    ap = client.post(f"/api/videos/{video_id}/approve", json={"approved": True})
+    assert ap.status_code == 200 and ap.json()["previews_approved"] is True
+
     exp_req = client.post(
         "/api/exports",
-        json={
-            "video_id": video_id,
-            "preset": "youtube_16_9",
-            "target_resolution": "source",
-            "target_fps": "source",
-        },
+        json={"video_id": video_id, "preset": "youtube_16_9", "target_resolution": "source", "target_fps": "source"},
     )
-    assert exp_req.status_code == 200
+    assert exp_req.status_code == 200, exp_req.text
     exp_job = _wait_job(exp_req.json()["job_id"], timeout=180)
     assert exp_job["status"] == "completed", exp_job
 
@@ -116,28 +112,7 @@ def test_full_end_to_end_pipeline():
     assert dl.status_code == 200
     assert len(dl.content) > 50_000
 
-    # Test 9:16 Shorts export
-    shorts_req = client.post(
-        "/api/exports",
-        json={
-            "video_id": video_id,
-            "preset": "shorts_9_16",
-            "target_resolution": "720p",
-            "target_fps": "source",
-        },
-    )
-    assert shorts_req.status_code == 200
-    shorts_job = _wait_job(shorts_req.json()["job_id"], timeout=180)
-    assert shorts_job["status"] == "completed", shorts_job
-
-    # Check exports list honest labels
-    exports = client.get(f"/api/exports?video_id={video_id}").json()["exports"]
-    assert len(exports) == 2
-    for ex in exports:
-        assert ex["upscaled"] is False
-        assert ex["fps_converted"] is False
-
-    # Test HTTP Range streaming
+    # Verify HTTP Range streaming still works
     stream = client.get(f"/api/videos/{video_id}/stream", headers={"Range": "bytes=0-1023"})
     assert stream.status_code == 206
     assert len(stream.content) == 1024

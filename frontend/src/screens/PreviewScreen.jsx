@@ -1,212 +1,274 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Play, Pause, SkipBack, SkipForward, Save, Film } from 'lucide-react';
-import { formatTime } from '../api';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Pause, Play, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import { api, formatTime } from '../api';
 
 export default function PreviewScreen({
   video,
-  highlights,
-  activeHighlight,
-  onSelectHighlight,
-  onPatchHighlight,
-  onNavigate,
+  timeline,
+  onTimelineUpdated,
+  onApproved,
 }) {
   const videoRef = useRef(null);
+  const [selectedId, setSelectedId] = useState(null);
   const [playing, setPlaying] = useState(false);
-  const [currTime, setCurrTime] = useState(0);
-  const [trimStart, setTrimStart] = useState(0);
-  const [trimEnd, setTrimEnd] = useState(5);
-  const [saving, setSaving] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [comments, setComments] = useState({});
+  const [busyId, setBusyId] = useState(null);
+  const [approving, setApproving] = useState(false);
+  const [error, setError] = useState('');
 
-  const selected = activeHighlight || highlights[0] || null;
-  const duration = Number(video?.metadata?.duration || 1);
+  const clips = timeline || [];
+  const selectedClip = useMemo(
+    () => clips.find((c) => c.id === selectedId) || clips[0] || null,
+    [clips, selectedId]
+  );
 
   useEffect(() => {
-    if (selected) {
-      setTrimStart(selected.start_time);
-      setTrimEnd(selected.end_time);
-      if (videoRef.current) {
-        videoRef.current.currentTime = selected.start_time;
+    if (clips.length > 0 && (!selectedId || !clips.some((c) => c.id === selectedId))) {
+      setSelectedId(clips[0].id);
+    }
+    const nextComments = {};
+    for (const c of clips) {
+      nextComments[c.id] = c.comment || '';
+    }
+    setComments(nextComments);
+  }, [clips, selectedId]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !selectedClip) return;
+    el.pause();
+    setPlaying(false);
+    const seekToStart = () => {
+      try {
+        el.currentTime = selectedClip.source_start;
+        setCurrentTime(selectedClip.source_start);
+      } catch {
+        // ignore seek before metadata
       }
-    }
-  }, [selected?.id]);
-
-  if (!video) {
-    return (
-      <div className="surface empty-state">
-        <Film size={36} color="var(--text-muted)" />
-        <h2>Nothing to preview</h2>
-        <p>Upload a gameplay video to scrub and preview highlights.</p>
-        <button className="btn btn-primary" onClick={() => onNavigate('upload')}>Upload Video</button>
-      </div>
-    );
-  }
-
-  const jumpTo = (t, autoplay = true) => {
-    if (!videoRef.current) return;
-    videoRef.current.currentTime = Math.max(0, t);
-    if (autoplay) {
-      videoRef.current.play().catch(() => {});
-    }
-  };
-
-  const playSegment = () => {
-    if (!videoRef.current || !selected) return;
-    if (playing) {
-      videoRef.current.pause();
+    };
+    if (el.readyState >= 1) {
+      seekToStart();
     } else {
-      videoRef.current.currentTime = trimStart;
-      videoRef.current.play().catch(() => {});
+      el.addEventListener('loadedmetadata', seekToStart, { once: true });
+      return () => el.removeEventListener('loadedmetadata', seekToStart);
     }
-  };
+  }, [selectedClip?.id, selectedClip?.source_start]);
 
   const handleTimeUpdate = () => {
-    if (!videoRef.current) return;
-    const t = videoRef.current.currentTime;
-    setCurrTime(t);
-    if (selected && t >= trimEnd && playing) {
-      videoRef.current.pause();
+    const el = videoRef.current;
+    if (!el || !selectedClip) return;
+    setCurrentTime(el.currentTime);
+    if (el.currentTime >= selectedClip.source_end) {
+      el.pause();
+      setPlaying(false);
     }
   };
 
-  const step = (delta) => {
-    if (!highlights.length || !selected) return;
-    const idx = highlights.findIndex((h) => h.id === selected.id);
-    const next = (idx + delta + highlights.length) % highlights.length;
-    onSelectHighlight(highlights[next]);
+  const togglePlay = () => {
+    const el = videoRef.current;
+    if (!el || !selectedClip) return;
+    if (el.paused) {
+      if (el.currentTime < selectedClip.source_start || el.currentTime >= selectedClip.source_end) {
+        el.currentTime = selectedClip.source_start;
+      }
+      el.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+    } else {
+      el.pause();
+      setPlaying(false);
+    }
   };
 
-  const saveTrim = async () => {
-    if (!selected) return;
-    setSaving(true);
+  const handleSeek = (e) => {
+    const el = videoRef.current;
+    if (!el || !selectedClip) return;
+    const t = Number(e.target.value);
+    el.currentTime = t;
+    setCurrentTime(t);
+  };
+
+  const runCorrection = async (clip, action) => {
+    setBusyId(clip.id);
+    setError('');
     try {
-      await onPatchHighlight(selected.id, {
-        start_time: Math.max(0, Number(trimStart)),
-        end_time: Math.min(duration, Math.max(Number(trimStart) + 1, Number(trimEnd))),
-      });
+      const res = await api.correctClip(video.id, clip.id, action, comments[clip.id] || '');
+      onTimelineUpdated(res.timeline, res.qc_report, res.previews_approved);
+    } catch (err) {
+      setError(err.message);
     } finally {
-      setSaving(false);
+      setBusyId(null);
     }
   };
+
+  const handleApprove = async () => {
+    setApproving(true);
+    setError('');
+    try {
+      await api.approvePreviews(video.id, true);
+      onApproved();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  if (!video) {
+    return <div className="card">Upload a Wanwan gameplay video first.</div>;
+  }
+
+  const activeCount = clips.filter((c) => c.enabled !== false).length;
+  const approved = Boolean(video.settings?.previews_approved);
 
   return (
-    <div className="stack-lg">
-      <div className="page-header">
-        <div>
-          <h1>Highlight Preview</h1>
-          <p>Scrub moments directly via Range streaming and fine-tune start/end timestamps.</p>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {error && (
+        <div className="card" style={{ borderColor: 'var(--accent-red)', color: '#fecaca' }}>
+          {error}
         </div>
-        <span className="mono badge badge-cyan">{formatTime(currTime)} / {formatTime(duration)}</span>
-      </div>
+      )}
 
-      <div className="surface stack-md">
-        <div className="player-wrap">
-          <video
-            ref={videoRef}
-            src={`/api/videos/${video.id}/stream`}
-            controls
-            playsInline
-            preload="metadata"
-            onError={(e) => {
-  const v = e.currentTarget;
-  alert(
-    "VIDEO ERROR: " + v.error?.code +
-    "\nURL: " + v.currentSrc +
-    "\nMessage: " + (v.error?.message || "Unknown")
-  );
-}}
-onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onTimeUpdate={handleTimeUpdate}
-          />
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <h2 style={{ margin: 0, fontSize: 18 }}>
+            {selectedClip ? `Preview ${selectedClip.index}` : 'Previews'}
+          </h2>
+          {selectedClip && (
+            <span className="mono" style={{ opacity: 0.85 }}>
+              {formatTime(selectedClip.source_start)} – {formatTime(selectedClip.source_end)} (
+              {(selectedClip.source_end - selectedClip.source_start).toFixed(1)}s)
+            </span>
+          )}
         </div>
 
-        {/* Interactive highlight marker strip */}
-        <div>
-          <div className="row-between" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-            <span>Highlight markers (tap to jump)</span>
-            <span>{highlights.length} events</span>
-          </div>
-          <div className="marker-strip">
-            {highlights.map((h) => {
-              const left = (h.start_time / Math.max(1, duration)) * 100;
-              const width = Math.max(1.2, ((h.end_time - h.start_time) / Math.max(1, duration)) * 100);
-              const isSel = selected?.id === h.id;
-              return (
-                <button
-                  key={h.id}
-                  type="button"
-                  className="marker-dot"
-                  title={`${h.label} (${formatTime(h.start_time)})`}
-                  style={{
-                    left: `${left}%`,
-                    width: `${width}%`,
-                    background: isSel ? '#29b6d1' : h.excitement_score >= 82 ? '#f0a500' : '#8b99ad',
-                    zIndex: isSel ? 3 : 1,
-                  }}
-                  onClick={() => {
-                    onSelectHighlight(h);
-                    jumpTo(h.start_time, true);
-                  }}
-                />
-              );
-            })}
-          </div>
-        </div>
+        <video
+          ref={videoRef}
+          src={video.stream_url}
+          playsInline
+          preload="metadata"
+          onTimeUpdate={handleTimeUpdate}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          style={{ width: '100%', maxHeight: 360, borderRadius: 10, background: '#000' }}
+        />
 
-        {selected && (
-          <div className="surface-elevated stack-md">
-            <div className="row-between">
-              <div>
-                <h3>{selected.label}</h3>
-                <p style={{ fontSize: '0.82rem' }}>{selected.reason}</p>
-              </div>
-              <span className="badge badge-gold">Score {selected.excitement_score}</span>
-            </div>
-
-            <div className="row-wrap">
-              <button className="btn btn-secondary btn-sm" onClick={() => step(-1)}>
-                <SkipBack size={15} /> Prev
-              </button>
-              <button id="play-segment-btn" className="btn btn-primary btn-sm" onClick={playSegment}>
-                {playing ? <><Pause size={15} /> Pause</> : <><Play size={15} /> Play Clip</>}
-              </button>
-              <button className="btn btn-secondary btn-sm" onClick={() => step(1)}>
-                Next <SkipForward size={15} />
-              </button>
-            </div>
-
-            <div className="grid-2">
-              <div>
-                <label className="field-label" htmlFor="trim-start">Start (sec)</label>
-                <input
-                  id="trim-start"
-                  type="number"
-                  step="0.2"
-                  min="0"
-                  max={duration}
-                  value={trimStart}
-                  onChange={(e) => setTrimStart(Number(e.target.value))}
-                />
-              </div>
-              <div>
-                <label className="field-label" htmlFor="trim-end">End (sec)</label>
-                <input
-                  id="trim-end"
-                  type="number"
-                  step="0.2"
-                  min="0"
-                  max={duration}
-                  value={trimEnd}
-                  onChange={(e) => setTrimEnd(Number(e.target.value))}
-                />
-              </div>
-            </div>
-
-            <button className="btn btn-secondary btn-sm" onClick={saveTrim} disabled={saving}>
-              <Save size={15} /> {saving ? 'Saving...' : 'Save Timestamp Trim'}
+        {selectedClip && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button type="button" className="btn btn-primary" onClick={togglePlay}>
+              {playing ? <Pause size={16} /> : <Play size={16} />}
+              {playing ? 'Pause' : 'Play'}
             </button>
+            <input
+              type="range"
+              min={selectedClip.source_start}
+              max={selectedClip.source_end}
+              step={0.1}
+              value={Math.min(Math.max(currentTime, selectedClip.source_start), selectedClip.source_end)}
+              onChange={handleSeek}
+              style={{ flex: 1 }}
+            />
+            <span className="mono" style={{ minWidth: 58, textAlign: 'right' }}>
+              {formatTime(currentTime)}
+            </span>
           </div>
         )}
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {clips.length === 0 ? (
+          <div className="card">No combat clips detected yet.</div>
+        ) : (
+          clips.map((clip) => {
+            const isSelected = selectedClip?.id === clip.id;
+            const isRemoved = clip.enabled === false;
+            const isBusy = busyId === clip.id;
+            return (
+              <div
+                key={clip.id}
+                className="card"
+                onClick={() => setSelectedId(clip.id)}
+                style={{
+                  cursor: 'pointer',
+                  opacity: isRemoved ? 0.55 : 1,
+                  borderColor: isSelected ? 'var(--accent-cyan)' : undefined,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 16 }}>
+                    {clip.index}
+                    {isRemoved ? ' (Removed)' : ''}
+                  </strong>
+                  <span className="mono" style={{ fontSize: 13, opacity: 0.85 }}>
+                    {formatTime(clip.source_start)} – {formatTime(clip.source_end)} ·{' '}
+                    {(clip.source_end - clip.source_start).toFixed(1)}s
+                  </span>
+                </div>
+
+                <div
+                  style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <input
+                    type="text"
+                    placeholder="Comment (e.g. start 3s earlier, extend 4s)"
+                    value={comments[clip.id] ?? ''}
+                    onChange={(e) => setComments((prev) => ({ ...prev, [clip.id]: e.target.value }))}
+                    onBlur={() => {
+                      if ((comments[clip.id] || '').trim() !== (clip.comment || '').trim()) {
+                        runCorrection(clip, 'comment');
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 180,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid rgba(255,255,255,0.14)',
+                      background: 'rgba(0,0,0,0.25)',
+                      color: 'inherit',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={isBusy}
+                    onClick={() => runCorrection(clip, 'regenerate')}
+                  >
+                    <RefreshCw size={14} /> Regenerate
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={isBusy}
+                    onClick={() => runCorrection(clip, isRemoved ? 'restore' : 'remove')}
+                  >
+                    {isRemoved ? <RotateCcw size={14} /> : <Trash2 size={14} />}
+                    {isRemoved ? 'Restore' : 'Remove'}
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+        <div>
+          <strong>{activeCount}</strong> active clip{activeCount === 1 ? '' : 's'} ready
+          {approved ? ' · Approved' : ' · Review before export'}
+        </div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={approving || activeCount === 0}
+          onClick={handleApprove}
+        >
+          <CheckCircle2 size={16} />
+          {approving ? 'Approving...' : 'Approve Previews & Continue to Export'}
+        </button>
       </div>
     </div>
   );
