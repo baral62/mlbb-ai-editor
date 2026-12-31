@@ -82,13 +82,32 @@ def test_real_victory_and_scoreboard_screens():
     sb_res = scan_outcome_and_scoreboard(sb_img)
     assert sb_res["outcome"] == "victory", sb_res
     assert sb_res["is_scoreboard"] is True, sb_res
-    print("Scoreboard final_kda:", sb_res["final_kda"])
+    assert sb_res["final_kda"] == (20, 4, 6), sb_res
 
-    # Also print top-right KDA readings on gameplay screenshots
-    for name in (
-        "Screenshot_2026-12-31-11-08-23-546_com.google.android.apps.nbu.files.jpg",
-        "Screenshot_2026-12-31-11-09-15-398_com.google.android.apps.nbu.files.jpg",
-        "Screenshot_2026-12-31-11-19-07-212_com.google.android.apps.nbu.files.jpg",
-    ):
-        img = cv2.imread(str(SHOT_DIR / name))
-        print(f"Top-right KDA ({name[11:30]}):", read_top_right_kda(img))
+    # Top-right KDA on 11-19-07 (MANIAC: 14 / 2 / 1)
+    maniac_img = cv2.imread(str(SHOT_DIR / "Screenshot_2026-12-31-11-19-07-212_com.google.android.apps.nbu.files.jpg"))
+    assert read_top_right_kda(maniac_img) == (14, 2, 1)
+
+
+@pytest.mark.skipif(not HAS_SHOTS, reason="Real MLBB screenshots or local Wanwan reference not present")
+def test_real_small_assist_portrait_validation():
+    from app.ocr_engine import verify_banner_ownership
+    from app.portrait_matcher import crop_all_banner_portraits
+
+    matcher = WanwanPortraitMatcher()
+    # 1. On real MANIAC screenshot (11-19-07), the small assist portrait below Wanwan is another ally hero (NOT Wanwan)
+    maniac_img = cv2.imread(str(SHOT_DIR / "Screenshot_2026-12-31-11-19-07-212_com.google.android.apps.nbu.files.jpg"))
+    _, _, real_assist_roi = crop_all_banner_portraits(maniac_img)
+    ally_assist_res = matcher.match_region(real_assist_roi, scales=(28, 36, 44, 52))
+    assert ally_assist_res["matched"] is False, f"Other ally small assist portrait falsely matched Wanwan: {ally_assist_res}"
+
+    # 2. When Wanwan's real reference portrait is scaled to real small assist-portrait size (44x44)
+    #    inside the real assist strip, it is matched and confirmed as a Wanwan assist
+    wanwan_ref = cv2.imread(str(WANWAN_REF_DIR / "wanwan_pov_ref.png"))
+    small_wanwan = cv2.resize(wanwan_ref, (44, 44), interpolation=cv2.INTER_AREA)
+    composite_strip = real_assist_roi.copy()
+    composite_strip[10:54, 80:124] = small_wanwan
+    wanwan_assist_res = matcher.match_region(composite_strip, scales=(28, 36, 44, 52))
+    assert wanwan_assist_res["matched"] is True, f"Small Wanwan assist portrait not matched: {wanwan_assist_res}"
+    events = verify_banner_ownership("an ally has slain an enemy", {"matched": False, "uncertain": False, "score": 0.2}, wanwan_assist_res)
+    assert any(e["type"] == "assist" and e["verified_visual"] is True for e in events)

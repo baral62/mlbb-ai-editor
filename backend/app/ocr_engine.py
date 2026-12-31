@@ -119,32 +119,48 @@ def _banner_bar_visible(frame: np.ndarray) -> bool:
     return float(np.mean(colored)) > 0.06
 
 
+def _read_digit_slot(crop: np.ndarray, thr: int = 145) -> Optional[int]:
+    if crop is None or crop.size == 0:
+        return None
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    g = cv2.resize(g, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    _, th = cv2.threshold(g, thr, 255, cv2.THRESH_BINARY_INV)
+    th = cv2.copyMakeBorder(th, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+    for psm in ("8", "10"):
+        try:
+            raw = pytesseract.image_to_string(
+                th,
+                config=f"--oem 3 --psm {psm} -c tessedit_char_whitelist=0123456789",
+                timeout=2,
+            ).strip()
+        except Exception:
+            continue
+        m = re.search(r"\d+", raw)
+        if m:
+            return int(m.group(0))
+    return None
+
+
 def read_top_right_kda(frame: np.ndarray) -> Optional[Tuple[int, int, int]]:
     """
-    Read Wanwan's top-right KDA counter (Kills / Deaths / Assists) from native-resolution HUD ROI.
+    Read Wanwan's top-right KDA counter (Kills / Deaths / Assists) by cropping 3
+    separate digit sub-slots that exclude the sword, skull, and assist icons.
     Returns (K, D, A) or None if unreadable.
     """
     h, w = frame.shape[:2]
-    kda_roi = frame[int(h * 0.015) : int(h * 0.075), int(w * 0.72) : int(w * 0.86)]
-    if kda_roi.size == 0:
-        return None
-    gray = cv2.cvtColor(kda_roi, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(gray, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-    for thr in (155, 130):
-        _, thresh = cv2.threshold(gray, thr, 255, cv2.THRESH_BINARY_INV)
-        try:
-            raw = pytesseract.image_to_string(
-                thresh,
-                config="--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789 ",
-                timeout=2,
-            )
-        except Exception:
-            continue
-        nums = [int(x) for x in re.findall(r"\d+", raw)]
-        if len(nums) >= 3:
-            k, d, a = nums[0], nums[1], nums[2]
-            if 0 <= k <= 60 and 0 <= d <= 40 and 0 <= a <= 60:
-                return (k, d, a)
+    y0, y1 = int(h * 0.022), int(h * 0.062)
+    # Digit-only sub-slots (skipping sword/skull/assist icons on the left of each number)
+    slots = ((0.754, 0.773), (0.793, 0.809), (0.827, 0.843))
+    vals: List[int] = []
+    for x0, x1 in slots:
+        crop = frame[y0:y1, int(w * x0) : int(w * x1)]
+        v = _read_digit_slot(crop, thr=145)
+        if v is None:
+            return None
+        vals.append(v)
+    k, d, a = vals[0], vals[1], vals[2]
+    if 0 <= k <= 60 and 0 <= d <= 40 and 0 <= a <= 60:
+        return (k, d, a)
     return None
 
 
@@ -157,7 +173,6 @@ def scan_outcome_and_scoreboard(frame: np.ndarray) -> Dict[str, Any]:
     top_roi = frame[int(h * 0.02) : int(h * 0.16), int(w * 0.30) : int(w * 0.70)]
 
     center_txt = _ocr_roi(center_roi, psm_list=("6", "11"))
-    # Also test high-brightness inverted threshold for metallic gold VICTORY/DEFEAT text
     if "victory" not in center_txt and "defeat" not in center_txt and center_roi.size > 0:
         cg = cv2.cvtColor(center_roi, cv2.COLOR_BGR2GRAY)
         _, cth = cv2.threshold(cg, 190, 255, cv2.THRESH_BINARY_INV)
@@ -182,23 +197,16 @@ def scan_outcome_and_scoreboard(frame: np.ndarray) -> Dict[str, Any]:
         is_scoreboard = True
         if outcome is None:
             outcome = "victory" if "victory" in top_txt else "defeat"
-        # Row 1 KDA region (top-left player row on MLBB scoreboard)
-        row_roi = frame[int(h * 0.21) : int(h * 0.28), int(w * 0.29) : int(w * 0.42)]
-        if row_roi.size > 0:
-            gray = cv2.cvtColor(row_roi, cv2.COLOR_BGR2GRAY)
-            gray = cv2.resize(gray, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
-            _, th = cv2.threshold(gray, 145, 255, cv2.THRESH_BINARY_INV)
-            try:
-                raw = pytesseract.image_to_string(
-                    th,
-                    config="--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789 ",
-                    timeout=2,
-                )
-                nums = [int(x) for x in re.findall(r"\d+", raw)]
-                if len(nums) >= 3 and nums[0] <= 60 and nums[1] <= 40 and nums[2] <= 60:
-                    final_kda = (nums[0], nums[1], nums[2])
-            except Exception:
-                pass
+        # Row 1 KDA: 3 separated columns (K, D, A) on MLBB scoreboard
+        y0, y1 = int(h * 0.215), int(h * 0.265)
+        sb_slots = ((0.308, 0.328), (0.330, 0.348), (0.349, 0.367))
+        sb_vals: List[int] = []
+        for x0, x1 in sb_slots:
+            v = _read_digit_slot(frame[y0:y1, int(w * x0) : int(w * x1)], thr=135)
+            if v is not None:
+                sb_vals.append(v)
+        if len(sb_vals) == 3 and sb_vals[0] <= 60 and sb_vals[1] <= 40 and sb_vals[2] <= 60:
+            final_kda = (sb_vals[0], sb_vals[1], sb_vals[2])
 
     return {
         "outcome": outcome,
