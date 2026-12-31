@@ -155,8 +155,11 @@ def list_videos() -> List[Dict[str, Any]]:
             for r in rows:
                 v = _row_to_video(r)
                 hl_count = conn.execute("SELECT COUNT(*) FROM highlights WHERE video_id = ?", (v["id"],)).fetchone()[0]
+                tl_row = conn.execute("SELECT clips_json FROM timelines WHERE video_id = ?", (v["id"],)).fetchone()
+                clip_count = len(json.loads(tl_row["clips_json"])) if tl_row else 0
                 exp_count = conn.execute("SELECT COUNT(*) FROM exports WHERE video_id = ?", (v["id"],)).fetchone()[0]
                 v["highlight_count"] = hl_count
+                v["clip_count"] = clip_count
                 v["export_count"] = exp_count
                 v["stream_url"] = f"/api/videos/{v['id']}/stream"
                 out.append(v)

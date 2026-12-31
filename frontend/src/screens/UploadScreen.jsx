@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Film, ImagePlus, Sparkles, Trash2, Upload } from 'lucide-react';
-import { api, formatBytes } from '../api';
+import { AlertCircle, CheckCircle2, Film, ImagePlus, Play, Sparkles, Trash2, Upload } from 'lucide-react';
+import { api, formatBytes, formatTime } from '../api';
 
-export default function UploadScreen({ capabilities, onUploaded }) {
+export default function UploadScreen({ capabilities, uploadedVideo, onUploaded, onStartAnalysis }) {
   const inputRef = useRef(null);
   const tplInputRef = useRef(null);
+  const uploadInFlightRef = useRef(false);
+  const analyzeInFlightRef = useRef(false);
+
   const [selectedFile, setSelectedFile] = useState(null);
   const [uploading, setUploading] = useState(false);
+  const [startingAnalysis, setStartingAnalysis] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [error, setError] = useState('');
   const [templates, setTemplates] = useState([]);
@@ -23,21 +27,40 @@ export default function UploadScreen({ capabilities, onUploaded }) {
     setSelectedFile(file);
   };
 
-  const handleStart = async () => {
-    if (!selectedFile) return;
+  const handleUploadOnly = async () => {
+    if (!selectedFile || uploadInFlightRef.current) return;
+    uploadInFlightRef.current = true;
     setUploading(true);
     setUploadPct(0);
     setError('');
     try {
       const res = await api.uploadVideoWithProgress(
         selectedFile,
-        { autoAnalyze: true },
+        { autoAnalyze: false },
         (pct) => setUploadPct(pct)
       );
+      setSelectedFile(null);
       onUploaded(res);
     } catch (err) {
       setError(err.message);
+    } finally {
+      uploadInFlightRef.current = false;
       setUploading(false);
+    }
+  };
+
+  const handleStartAnalysis = async () => {
+    if (!uploadedVideo?.id || analyzeInFlightRef.current) return;
+    analyzeInFlightRef.current = true;
+    setStartingAnalysis(true);
+    setError('');
+    try {
+      await onStartAnalysis(uploadedVideo.id);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      analyzeInFlightRef.current = false;
+      setStartingAnalysis(false);
     }
   };
 
@@ -100,12 +123,12 @@ export default function UploadScreen({ capabilities, onUploaded }) {
           <>
             <h3 style={{ margin: '0 0 6px' }}>{selectedFile.name}</h3>
             <p className="mono" style={{ margin: 0, opacity: 0.8 }}>
-              {formatBytes(selectedFile.size)} · Ready for Wanwan POV analysis
+              {formatBytes(selectedFile.size)} · Ready to upload
             </p>
           </>
         ) : (
           <>
-            <h3 style={{ margin: '0 0 6px' }}>Select Raw Wanwan Full-Match Gameplay</h3>
+            <h3 style={{ margin: '0 0 6px' }}>Step 1: Select Raw Wanwan Full-Match Gameplay</h3>
             <p style={{ margin: '0 0 10px', opacity: 0.8 }}>MP4, MOV, or MKV</p>
             <span className="badge">Max {capabilities?.max_upload_mb || 2048} MB</span>
           </>
@@ -128,16 +151,16 @@ export default function UploadScreen({ capabilities, onUploaded }) {
         type="button"
         className="btn btn-primary"
         disabled={!selectedFile || uploading}
-        onClick={handleStart}
+        onClick={handleUploadOnly}
         style={{ justifyContent: 'center', padding: '12px 18px', fontSize: 15 }}
       >
-        <Sparkles size={18} />
-        {uploading ? 'Uploading...' : 'Upload & Analyze Wanwan Match'}
+        <Upload size={18} />
+        {uploading ? 'Uploading...' : 'Upload Video (Do Not Analyze Yet)'}
       </button>
 
       <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <strong>Wanwan Portrait Calibration ({templates.length} loaded)</strong>
+          <strong>Step 2: Wanwan Portrait Calibration ({templates.length} loaded)</strong>
           <span style={{ fontSize: 12, opacity: 0.75 }}>Local templates in data/wanwan_refs/</span>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -195,6 +218,31 @@ export default function UploadScreen({ capabilities, onUploaded }) {
           </div>
         )}
       </div>
+
+      {uploadedVideo && (
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10, borderColor: 'var(--accent-cyan)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <CheckCircle2 size={18} />
+            <strong>Step 3: Ready to Analyze — {uploadedVideo.filename || uploadedVideo.original_filename}</strong>
+          </div>
+          {uploadedVideo.metadata && (
+            <div className="mono" style={{ fontSize: 12, opacity: 0.85 }}>
+              {formatTime(uploadedVideo.metadata.duration)} · {uploadedVideo.metadata.width}×{uploadedVideo.metadata.height} ·{' '}
+              {formatBytes(uploadedVideo.metadata.file_size_bytes || 0)}
+            </div>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={startingAnalysis || uploading}
+            onClick={handleStartAnalysis}
+            style={{ justifyContent: 'center', padding: '12px 18px', fontSize: 15 }}
+          >
+            <Sparkles size={18} />
+            {startingAnalysis ? 'Starting Analysis...' : 'Start Wanwan Analysis'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

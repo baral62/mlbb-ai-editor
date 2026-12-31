@@ -22,10 +22,34 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .config import DATA_DIR
+from .config import BASE_DIR, DATA_DIR
 
-WANWAN_REF_DIR = DATA_DIR / "wanwan_refs"
+TRACKED_WANWAN_REF_DIR = (BASE_DIR / "data" / "wanwan_refs").resolve()
+WANWAN_REF_DIR = (DATA_DIR / "wanwan_refs").resolve()
 WANWAN_REF_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _reference_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    for d in (TRACKED_WANWAN_REF_DIR, WANWAN_REF_DIR):
+        rd = d.resolve()
+        if rd not in dirs and rd.exists():
+            dirs.append(rd)
+    return dirs
+
+
+def _iter_reference_files() -> List[Path]:
+    seen: set[Path] = set()
+    files: List[Path] = []
+    for d in _reference_dirs():
+        for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            for p in sorted(d.glob(ext)):
+                rp = p.resolve()
+                if rp not in seen and rp.is_file():
+                    seen.add(rp)
+                    files.append(rp)
+    return files
+
 
 # Calibrated MLBB top-center notification banner portrait ROIs (normalized x0, y0, x1, y1)
 # Verified against real 2000x923 mobile frames while also covering standard 16:9 HUD layouts
@@ -103,11 +127,10 @@ class WanwanPortraitMatcher:
 
     def _load_disk_templates(self) -> None:
         WANWAN_REF_DIR.mkdir(parents=True, exist_ok=True)
-        for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
-            for p in sorted(WANWAN_REF_DIR.glob(ext)):
-                img = cv2.imread(str(p), cv2.IMREAD_COLOR)
-                if img is not None and img.size > 0:
-                    self.templates.append(_prep_48(img))
+        for p in _iter_reference_files():
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if img is not None and img.size > 0:
+                self.templates.append(_prep_48(img))
 
     @property
     def has_templates(self) -> bool:
@@ -262,16 +285,15 @@ def detect_victim_portrait(victim_roi: np.ndarray) -> bool:
 def list_reference_templates() -> List[Dict[str, Any]]:
     WANWAN_REF_DIR.mkdir(parents=True, exist_ok=True)
     items: List[Dict[str, Any]] = []
-    for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
-        for p in sorted(WANWAN_REF_DIR.glob(ext)):
-            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
-            h, w = (img.shape[:2] if img is not None else (0, 0))
-            items.append({
-                "filename": p.name,
-                "width": int(w),
-                "height": int(h),
-                "size_bytes": p.stat().st_size,
-            })
+    for p in _iter_reference_files():
+        img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        h, w = (img.shape[:2] if img is not None else (0, 0))
+        items.append({
+            "filename": p.name,
+            "width": int(w),
+            "height": int(h),
+            "size_bytes": p.stat().st_size,
+        })
     return items
 
 

@@ -50,6 +50,48 @@ def test_unsupported_upload_rejected():
     assert r.status_code == 400
 
 
+def test_portrait_loading_cwd_independent_and_upload_analyze_separation():
+    import os
+
+    old_cwd = os.getcwd()
+    try:
+        os.chdir("/tmp")
+        tpl = client.get("/api/calibration/templates")
+        assert tpl.status_code == 200
+        names = [t["filename"] for t in tpl.json()["templates"]]
+        assert "wanwan_pov_ref.png" in names, f"Tracked Wanwan ref missing from /tmp CWD: {names}"
+    finally:
+        os.chdir(old_cwd)
+
+    real_clip = ROOT.parent / "data" / "uploads" / "550a1d51fb.mp4"
+    if not real_clip.exists():
+        real_clip = ROOT.parent / "data" / "samples" / "sample_franco_gameplay.mp4"
+
+    # Upload without auto_analyze -> must NOT start analysis automatically
+    with open(real_clip, "rb") as f:
+        up = client.post("/api/videos/upload", files={"file": (real_clip.name, f, "video/mp4")})
+    assert up.status_code == 200, up.text
+    vid = up.json()["video_id"]
+    assert up.json()["job_id"] is None
+
+    # Explicit analyze + immediate duplicate call -> must return same job_id without spawning a second job
+    a1 = client.post(f"/api/videos/{vid}/analyze")
+    a2 = client.post(f"/api/videos/{vid}/analyze")
+    assert a1.status_code == 200 and a2.status_code == 200
+    assert a1.json()["job_id"] == a2.json()["job_id"]
+    assert a2.json()["already_running"] is True
+
+    done = _wait_job(a1.json()["job_id"], timeout=120)
+    assert done["status"] == "completed", done
+
+    # History list includes clip_count and GET /api/videos/{vid} retrieves existing previews without re-analyzing
+    hist = client.get("/api/videos").json()["videos"]
+    entry = next(v for v in hist if v["id"] == vid)
+    assert entry["clip_count"] >= 1
+    detail = client.get(f"/api/videos/{vid}").json()
+    assert len(detail["timeline"]) == entry["clip_count"]
+
+
 def test_real_footage_end_to_end_pipeline():
     # Validate on available real footage clip (550a1d51fb.mp4)
     real_clip = ROOT.parent / "data" / "uploads" / "550a1d51fb.mp4"

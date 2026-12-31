@@ -48,6 +48,12 @@ export default function App() {
     });
     setTimeline([]);
     setExportsList([]);
+    setActiveJobId(null);
+    loadVideos();
+  };
+
+  const handleStartAnalysis = async (videoId) => {
+    const res = await api.analyzeVideo(videoId);
     setActiveJobId(res.job_id);
     setTab('progress');
     loadVideos();
@@ -62,8 +68,19 @@ export default function App() {
   };
 
   const handleSelectHistory = async (videoId) => {
-    await loadVideoDetail(videoId);
-    setTab('previews');
+    const res = await api.getVideo(videoId);
+    setActiveVideo(res.video);
+    setTimeline(res.timeline || []);
+    setExportsList(res.exports || []);
+    const runningJob = (res.jobs || []).find(
+      (j) => j.job_type === 'analysis' && (j.status === 'queued' || j.status === 'running')
+    );
+    if (runningJob) {
+      setActiveJobId(runningJob.id);
+      setTab('progress');
+    } else {
+      setTab('previews');
+    }
   };
 
   const handleDeleteHistory = async (videoId) => {
@@ -110,7 +127,12 @@ export default function App() {
 
       <main className="app-main">
         {tab === 'upload' && (
-          <UploadScreen capabilities={capabilities} onUploaded={handleUploaded} />
+          <UploadScreen
+            capabilities={capabilities}
+            uploadedVideo={activeVideo}
+            onUploaded={handleUploaded}
+            onStartAnalysis={handleStartAnalysis}
+          />
         )}
         {tab === 'progress' && activeJobId && (
           <ProgressScreen
@@ -149,8 +171,10 @@ export default function App() {
         {tab === 'history' && (
           <HistoryScreen
             videos={videos}
-            onSelect={handleSelectHistory}
-            onDelete={handleDeleteHistory}
+            activeVideoId={activeVideo?.id}
+            onOpenVideo={handleSelectHistory}
+            onDeleteVideo={handleDeleteHistory}
+            onNavigate={setTab}
           />
         )}
       </main>

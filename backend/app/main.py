@@ -131,7 +131,7 @@ def remove_calibration_template(filename: str) -> Dict[str, Any]:
 @app.post("/api/videos/upload")
 async def upload_video(
     file: UploadFile = File(...),
-    auto_analyze: bool = Form(True),
+    auto_analyze: bool = Form(False),
 ) -> Dict[str, Any]:
     orig_name = file.filename or "wanwan_match.mp4"
     ext = Path(orig_name).suffix.lower()
@@ -229,8 +229,11 @@ def delete_video(video_id: str) -> Dict[str, Any]:
 def trigger_analyze(video_id: str) -> Dict[str, Any]:
     if not db.get_video(video_id):
         raise HTTPException(status_code=404, detail="Video not found.")
+    for j in db.list_jobs_for_video(video_id):
+        if j.get("job_type") == "analysis" and j.get("status") in ("queued", "running"):
+            return {"job_id": j["id"], "video_id": video_id, "already_running": True}
     job_id = submit_analysis_job(video_id)
-    return {"job_id": job_id, "video_id": video_id}
+    return {"job_id": job_id, "video_id": video_id, "already_running": False}
 
 
 @app.post("/api/videos/{video_id}/clips/{clip_id}/correct")

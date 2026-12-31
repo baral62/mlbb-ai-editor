@@ -43,7 +43,7 @@ export default function HistoryScreen({ videos, activeVideoId, onOpenVideo, onDe
                       </span>
                     </div>
                     <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                      {formatTime(m.duration)} · {m.width}×{m.height} · {formatBytes(v.metadata?.file_size_bytes || 0)} · {v.highlight_count || 0} highlights · {v.export_count || 0} exports
+                      {formatTime(m.duration)} · {m.width}×{m.height} · {formatBytes(v.metadata?.file_size_bytes || 0)} · {v.clip_count ? `${v.clip_count} clips` : `${v.highlight_count || 0} highlights`} · {v.export_count || 0} exports
                     </div>
                   </div>
                 </div>
