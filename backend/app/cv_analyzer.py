@@ -1,65 +1,175 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 import cv2
 import numpy as np
 
 
-def compute_frame_metrics(prev_small: np.ndarray | None, curr_bgr: np.ndarray) -> Dict[str, Any]:
+def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
     """
-    Lightweight CPU-friendly OpenCV metrics on a 320x180 downscaled frame for Wanwan POV:
-    - motion_score: normalized mean frame difference (0-1)
-    - flash_score: sudden luminance jump / skill burst (0-1)
-    - red_gold_ratio / cyan_energy: skill & weakness/crossbow FX saturation cues
-    - combat_intensity: distinguishes enemy hero fights & Tiger Pace jumps from roaming/farming
-    - jump_dx, jump_dy: dominant gameplay motion vector (Tiger Pace jump direction proxy)
-    - wanwan_cx, wanwan_cy: normalized active focus position (0-1)
-    - env_hist: compact 8-bin hue histogram of the map environment for transition matching
+    Full-resolution playfield crop detector for MLBB enemy hero red HP bars.
+    Optimized for 1920x1080 (and mobile ultrawide like 2000x923) WITHOUT resizing
+    the entire frame to 320x180.
+
+    Handles:
+    - Screen-edge enemy heroes (wide playfield crop y: 10%..86%, x: 8%..92%,
+      explicitly masking out top-left minimap and bottom-right skill buttons)
+    - Partial / low-HP enemy hero bars (checks dark hero HP frame width even when red fill shrinks)
+
+    Excludes:
+    - Minions (too narrow / thin, no wide hero HP frame)
+    - Jungle creeps, Turtle, and Lord HP bars (wide boss bar or top-center boss HUD)
+    - Red skill flashes / overlays (lack horizontal bar aspect & dark HP frame border)
     """
-    small = cv2.resize(curr_bgr, (320, 180), interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    h, w = frame_bgr.shape[:2]
+    y0, y1 = int(h * 0.10), int(h * 0.86)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    roi = frame_bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return {"enemy_hero_count": 0, "total_enemy_hp_pixels": 0, "bars": []}
 
-    # Playfield ROI (exclude top announcer/score HUD and bottom skill/joystick HUD)
-    play_hsv = hsv[26:152, 20:300]
-    play_gray = gray[26:152, 20:300]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-    edges = cv2.Canny(play_gray, 80, 180)
-    edge_density = float(np.mean(edges > 0))
+    # Saturated MLBB enemy hero HP red (wraps around 0/180 in OpenCV HSV)
+    red_mask = (((hue <= 8) | (hue >= 170)) & (sat >= 135) & (val >= 115)).astype(np.uint8) * 255
 
-    hue = play_hsv[:, :, 0]
-    sat = play_hsv[:, :, 1]
-    val = play_hsv[:, :, 2]
+    # Mask out top-left minimap (x < 21%, y < 32%) and bottom-right skill/K.O. HUD (x > 65%, y > 68%)
+    rh, rw = roi.shape[:2]
+    mm_x = max(0, int(w * 0.21) - x0)
+    mm_y = max(0, int(h * 0.32) - y0)
+    if mm_x > 0 and mm_y > 0:
+        red_mask[:mm_y, :mm_x] = 0
+    sk_x = max(0, int(w * 0.65) - x0)
+    sk_y = max(0, int(h * 0.68) - y0)
+    if sk_x < rw and sk_y < rh:
+        red_mask[sk_y:, sk_x:] = 0
 
-    # Warm gold/red/orange FX (Swallow's Path, weakness procs, enemy HP bars, Crossbow of Tang)
+    # Horizontal morphological close bridges the thin black HP-bar segment dividers
+    close_w = max(5, int(round(w * 0.004)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, 2))
+    closed = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+
+    # Full-bar and partial-bar geometry bounds (relative to native frame size)
+    min_bw_full = max(42, int(w * 0.036))     # standard enemy hero bar
+    min_bw_partial = max(24, int(w * 0.020))  # low-HP partial bar (requires wide dark hero frame)
+    max_bw = int(w * 0.125)                   # excludes wide Turtle/Lord/boss bars
+    min_bh = max(6, int(h * 0.007))
+    max_bh = max(24, int(h * 0.026))
+
+    bars: List[Tuple[int, int, int, int, int]] = []
+
+    for lbl in range(1, num_labels):
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+
+        if bw < min_bw_partial or bw > max_bw or bh < min_bh or bh > max_bh:
+            continue
+        fill_ratio = area / max(1.0, float(bw * bh))
+        if fill_ratio < 0.45:
+            continue
+
+        aspect = bw / max(1.0, float(bh))
+        is_partial = bw < min_bw_full
+        if not is_partial and (aspect < 3.6 or aspect > 22.0):
+            continue
+        if is_partial and (aspect < 1.8 or aspect > 12.0):
+            continue
+
+        # Verify dark HP-bar frame / hero level badge around the bar
+        pad_y0 = max(0, by - 4)
+        pad_y1 = min(rh, by + bh + 4)
+        pad_x0 = max(0, bx - max(12, int(w * 0.015)))
+        # For partial low-HP bars, the empty dark bar extends to the right up to hero bar width
+        right_ext = int(w * 0.055) if is_partial else 4
+        pad_x1 = min(rw, bx + bw + right_ext)
+        border_val = val[pad_y0:pad_y1, pad_x0:pad_x1]
+        dark_ratio = float(np.mean(border_val < 75))
+        if dark_ratio < (0.30 if is_partial else 0.18):
+            continue
+
+        red_px = int(np.count_nonzero(red_mask[by : by + bh, bx : bx + bw]))
+        bars.append((x0 + bx, y0 + by, bw, bh, red_px))
+
+    return {
+        "enemy_hero_count": len(bars),
+        "total_enemy_hp_pixels": sum(b[4] for b in bars),
+        "bars": bars,
+    }
+
+
+def _measure_player_hp_pixels(frame_bgr: np.ndarray) -> int:
+    """Count green player HP bar pixels near screen center (Wanwan POV)."""
+    h, w = frame_bgr.shape[:2]
+    crop = frame_bgr[int(h * 0.34) : int(h * 0.62), int(w * 0.40) : int(w * 0.60)]
+    if crop.size == 0:
+        return 0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    green = (hue >= 38) & (hue <= 82) & (sat >= 120) & (val >= 110)
+    return int(np.count_nonzero(green))
+
+
+def compute_frame_metrics(
+    prev_state: Dict[str, Any] | None,
+    curr_bgr: np.ndarray,
+) -> Dict[str, Any]:
+    """
+    Wanwan POV visual combat analyzer:
+    - Primary signal: full-resolution playfield crop enemy hero red HP bar detection
+      (NO full-frame resize to 320x180).
+    - Player participation signals: basic attack/jump motion, skill FX bursts,
+      bottom-right skill button cooldown changes, damage flash indicators, and player HP pixels.
+    - Continuity signature: jump_dx, jump_dy, wanwan_cx, wanwan_cy, env_hist.
+    """
+    hp_info = detect_enemy_hero_hp_bars(curr_bgr)
+    player_hp_px = _measure_player_hp_pixels(curr_bgr)
+
+    h, w = curr_bgr.shape[:2]
+    play_crop = curr_bgr[int(h * 0.14) : int(h * 0.82), int(w * 0.10) : int(w * 0.90)]
+    sub = play_crop[::4, ::4]
+    play_gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+    play_hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+
+    # Skill buttons region (bottom-right) subsampled for lightweight cooldown-change detection
+    skill_crop = curr_bgr[int(h * 0.50) : int(h * 0.92), int(w * 0.66) : int(w * 0.92)]
+    skill_gray = cv2.cvtColor(skill_crop[::4, ::4], cv2.COLOR_BGR2GRAY) if skill_crop.size > 0 else None
+
+    hue, sat, val = play_hsv[:, :, 0], play_hsv[:, :, 1], play_hsv[:, :, 2]
     warm_mask = (((hue < 28) | (hue > 162)) & (sat > 115) & (val > 125))
-    # Bright cyan/teal FX (Tiger Pace jumps, Needles in Flowers, skill trails)
     cyan_mask = ((hue >= 78) & (hue <= 110) & (sat > 110) & (val > 145))
     red_gold_ratio = float(np.mean(warm_mask))
     cyan_energy = float(np.mean(cyan_mask))
 
-    # Compact 8-bin environment hue histogram (for smooth export transition matching)
     hist = cv2.calcHist([play_hsv], [0], None, [8], [0, 180]).flatten()
     hist_sum = float(np.sum(hist)) or 1.0
     env_hist = [round(float(x) / hist_sum, 4) for x in hist]
 
     motion_score = 0.0
     flash_score = 0.0
+    skill_cooldown_changed = False
+    player_hp_reduced = False
     jump_dx = 0.0
     jump_dy = 0.0
     wanwan_cx = 0.5
     wanwan_cy = 0.5
 
-    if prev_small is not None:
-        prev_play = cv2.cvtColor(prev_small[26:152, 20:300], cv2.COLOR_BGR2GRAY)
-        diff = cv2.absdiff(prev_play, play_gray)
+    prev_play_gray = prev_state.get("play_gray") if isinstance(prev_state, dict) else prev_state
+    prev_skill_gray = prev_state.get("skill_gray") if isinstance(prev_state, dict) else None
+    prev_player_hp = int(prev_state.get("player_hp_pixels", 0)) if isinstance(prev_state, dict) else 0
+
+    if prev_play_gray is not None and prev_play_gray.shape == play_gray.shape:
+        diff = cv2.absdiff(prev_play_gray, play_gray)
         mean_diff = float(np.mean(diff))
         motion_score = min(1.0, mean_diff / 44.0)
-
-        lum_jump = abs(float(np.mean(play_gray)) - float(np.mean(prev_play)))
+        lum_jump = abs(float(np.mean(play_gray)) - float(np.mean(prev_play_gray)))
         flash_score = min(1.0, lum_jump / 40.0)
 
-        # Active motion centroid (proxy for Wanwan/fight focus & jump direction)
         active = (diff > 32).astype(np.uint8)
         m = cv2.moments(active)
         if m["m00"] > 120:
@@ -71,21 +181,37 @@ def compute_frame_metrics(prev_small: np.ndarray | None, curr_bgr: np.ndarray) -
             jump_dx = round(cx - 0.5, 3)
             jump_dy = round(cy - 0.5, 3)
 
-    # Hero combat has bursty skill FX + flashes + directional motion;
-    # roaming has steady low-FX motion; ordinary minion farming has low FX & low flash.
+    if prev_skill_gray is not None and skill_gray is not None and prev_skill_gray.shape == skill_gray.shape:
+        sk_diff = float(np.mean(cv2.absdiff(prev_skill_gray, skill_gray)))
+        skill_cooldown_changed = sk_diff >= 10.0
+
+    if prev_player_hp > 150 and player_hp_px < int(prev_player_hp * 0.88):
+        player_hp_reduced = True
+
     fx_energy = min(1.0, (red_gold_ratio * 6.5) + (cyan_energy * 8.0))
-    combat_intensity = min(
-        1.0,
-        motion_score * 0.42 + flash_score * 0.25 + fx_energy * 0.33,
-    )
+    damage_indicator_active = (fx_energy >= 0.14) or (flash_score >= 0.12)
+    wanwan_attack_active = (motion_score >= 0.14) or damage_indicator_active or skill_cooldown_changed
+
+    if hp_info["enemy_hero_count"] >= 1 and wanwan_attack_active:
+        combat_intensity = min(1.0, 0.55 + motion_score * 0.25 + fx_energy * 0.20)
+    else:
+        combat_intensity = min(0.30, motion_score * 0.20 + fx_energy * 0.10)
 
     return {
-        "small": small,
+        "play_gray": play_gray,
+        "skill_gray": skill_gray,
+        "player_hp_pixels": player_hp_px,
+        "player_hp_reduced": player_hp_reduced,
+        "skill_cooldown_changed": skill_cooldown_changed,
+        "damage_indicator_active": damage_indicator_active,
+        "enemy_hero_count": hp_info["enemy_hero_count"],
+        "total_enemy_hp_pixels": hp_info["total_enemy_hp_pixels"],
+        "enemy_bars": hp_info["bars"],
+        "wanwan_attack_active": wanwan_attack_active,
         "motion_score": round(motion_score, 4),
         "flash_score": round(flash_score, 4),
         "red_gold_ratio": round(red_gold_ratio, 4),
         "cyan_energy": round(cyan_energy, 4),
-        "edge_density": round(edge_density, 4),
         "combat_intensity": round(combat_intensity, 4),
         "jump_dx": jump_dx,
         "jump_dy": jump_dy,
@@ -103,23 +229,16 @@ def compute_signature_similarity(sig_a: Dict[str, Any], sig_b: Dict[str, Any]) -
     if not sig_a or not sig_b:
         return 0.5
 
-    # 1. Jump direction alignment
     dx_a, dy_a = float(sig_a.get("jump_dx", 0.0)), float(sig_a.get("jump_dy", 0.0))
     dx_b, dy_b = float(sig_b.get("jump_dx", 0.0)), float(sig_b.get("jump_dy", 0.0))
-    dir_dist = min(1.0, float(np.hypot(dx_a - dx_b, dy_a - dy_b)))
-    dir_sim = 1.0 - dir_dist
+    dir_sim = 1.0 - min(1.0, float(np.hypot(dx_a - dx_b, dy_a - dy_b)))
 
-    # 2. Screen position proximity
     cx_a, cy_a = float(sig_a.get("wanwan_cx", 0.5)), float(sig_a.get("wanwan_cy", 0.5))
     cx_b, cy_b = float(sig_b.get("wanwan_cx", 0.5)), float(sig_b.get("wanwan_cy", 0.5))
     pos_sim = 1.0 - min(1.0, float(np.hypot(cx_a - cx_b, cy_a - cy_b)))
 
-    # 3. Environment histogram intersection
     ha: List[float] = sig_a.get("env_hist") or []
     hb: List[float] = sig_b.get("env_hist") or []
-    if len(ha) == len(hb) and ha:
-        env_sim = float(sum(min(x, y) for x, y in zip(ha, hb)))
-    else:
-        env_sim = 0.5
+    env_sim = float(sum(min(x, y) for x, y in zip(ha, hb))) if (len(ha) == len(hb) and ha) else 0.5
 
     return round(max(0.0, min(1.0, dir_sim * 0.35 + pos_sim * 0.30 + env_sim * 0.35)), 4)

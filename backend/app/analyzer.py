@@ -12,6 +12,12 @@ import cv2
 
 from .config import ANALYSIS_SAMPLE_FPS, CHUNK_DIR, CHUNK_DURATION_SECONDS
 from .cv_analyzer import compute_frame_metrics
+from .fight_tracker import (
+    FIGHT_CONFIDENCE_THRESHOLD,
+    EnemyHPBarTracker,
+    KDATracker,
+    compute_fight_confidence,
+)
 from .ocr_engine import read_top_right_kda, scan_banner_frame, scan_outcome_and_scoreboard
 from .portrait_matcher import WanwanPortraitMatcher
 from .video_utils import plan_chunks, probe_video
@@ -168,7 +174,17 @@ def extract_wanwan_fights_from_samples(
                 "banner_end": banner_end,
             })
 
-    # B) Active Wanwan enemy hero combat windows (bursty skill FX + Tiger Pace jump motion)
+    # A2) Confirmed KDA changes (personal kill, assist, or death)
+    for s in ordered:
+        if s.get("kda_kill_inc") or s.get("kda_assist_inc") or s.get("kda_death_inc"):
+            t = float(s["t"])
+            raw_windows.append({
+                "combat_start": t,
+                "combat_end": t,
+                "banner_end": t,
+            })
+
+    # B) Active Wanwan enemy hero combat windows (confidence-scored or high combat_intensity, even if nobody dies)
     in_fight = False
     f_start = 0.0
     f_end = 0.0
@@ -178,25 +194,27 @@ def extract_wanwan_fights_from_samples(
             continue
         t = float(s["t"])
         ci = float(s.get("combat_intensity", 0.0))
-        if ci >= COMBAT_ACTIVE_THRESHOLD:
+        conf = float(s.get("fight_confidence", 0.0))
+        eff = max(ci, conf)
+        if eff >= FIGHT_CONFIDENCE_THRESHOLD or ci >= COMBAT_ACTIVE_THRESHOLD:
             if not in_fight:
                 in_fight = True
                 f_start = t
                 f_end = t
-                peak_intensity = ci
+                peak_intensity = eff
             else:
                 f_end = t
-                peak_intensity = max(peak_intensity, ci)
+                peak_intensity = max(peak_intensity, eff)
         else:
             if in_fight:
-                if (f_end - f_start) >= 1.5 or peak_intensity >= 0.52:
+                if (f_end - f_start) >= 1.5 or peak_intensity >= 0.55:
                     raw_windows.append({
                         "combat_start": f_start,
                         "combat_end": f_end,
                         "banner_end": f_end,
                     })
                 in_fight = False
-    if in_fight and ((f_end - f_start) >= 1.5 or peak_intensity >= 0.52):
+    if in_fight and ((f_end - f_start) >= 1.5 or peak_intensity >= 0.55):
         raw_windows.append({
             "combat_start": f_start,
             "combat_end": f_end,
@@ -294,7 +312,9 @@ def analyze_video_full(
         raise ValueError("OpenCV could not open video file.")
 
     samples: List[Dict[str, Any]] = []
-    prev_small = None
+    prev_cv_state: Optional[Dict[str, Any]] = None
+    kda_tracker = KDATracker()
+    hp_tracker = EnemyHPBarTracker()
     prev_kda: Optional[Tuple[int, int, int]] = None
     detected_outcome: Optional[str] = None
     scoreboard_detected = False
@@ -343,21 +363,39 @@ def analyze_video_full(
                         t += sample_step
                         continue
 
-                    cv_m = compute_frame_metrics(prev_small, frame)
-                    prev_small = cv_m["small"]
-                    ocr_res = scan_banner_frame(frame, portrait_matcher=matcher)
+                    cv_m = compute_frame_metrics(prev_cv_state, frame)
+                    prev_cv_state = {
+                        "play_gray": cv_m["play_gray"],
+                        "skill_gray": cv_m["skill_gray"],
+                        "player_hp_pixels": cv_m["player_hp_pixels"],
+                    }
+                    ocr_res = scan_banner_frame(frame, portrait_matcher=matcher, fast_mode=True)
+                    verified_banner = any(e.get("verified_visual") and not e.get("uncertain") for e in ocr_res["events"])
 
-                    # Track top-right KDA counter across consecutive frames to cross-check kills & assists
-                    curr_kda = read_top_right_kda(frame)
-                    kda_kill_inc = False
-                    kda_assist_inc = False
-                    if curr_kda is not None and prev_kda is not None:
-                        if curr_kda[0] == prev_kda[0] + 1 and curr_kda[1] >= prev_kda[1]:
-                            kda_kill_inc = True
-                        if curr_kda[2] == prev_kda[2] + 1 and curr_kda[1] >= prev_kda[1]:
-                            kda_assist_inc = True
-                    if curr_kda is not None:
-                        prev_kda = curr_kda
+                    # Temporal per-hero HP bar tracking
+                    hp_tr = hp_tracker.update(cv_m["enemy_bars"], int(frame.shape[1]))
+
+                    # Robust top-right KDA tracking (every 2s, or every 1s during combat/banners, to stay fast on Termux)
+                    do_kda = ocr_res["banner_active"] or hp_tr["tracked_enemy_count"] >= 1 or (int(round(t)) % 2 == 0)
+                    curr_kda = read_top_right_kda(frame) if do_kda else None
+                    kda_res = kda_tracker.update(curr_kda, corroborated_by_banner=verified_banner)
+                    if kda_res["confirmed_kda"] is not None:
+                        prev_kda = kda_res["confirmed_kda"]
+
+                    # Combine all evidence into a single fight confidence score (0..1)
+                    conf_res = compute_fight_confidence(
+                        kda_kill=kda_res["kill_confirmed"],
+                        kda_assist=kda_res["assist_confirmed"],
+                        kda_death=kda_res["death_confirmed"],
+                        verified_banner=verified_banner,
+                        enemy_hero_count=hp_tr["tracked_enemy_count"],
+                        persistent_enemy_count=hp_tr["persistent_enemy_count"],
+                        enemy_hp_reduced=hp_tr["enemy_hp_reduced"],
+                        player_hp_reduced=cv_m["player_hp_reduced"],
+                        player_attack_active=cv_m["wanwan_attack_active"],
+                        skill_cooldown_changed=cv_m["skill_cooldown_changed"],
+                        damage_indicator_active=cv_m["damage_indicator_active"],
+                    )
 
                     # Check Victory/Defeat/Scoreboard only in the final 15% of the video (saves CPU)
                     if t >= duration * 0.85:
@@ -372,13 +410,19 @@ def analyze_video_full(
                     samples.append({
                         "t": round(t, 2),
                         "combat_intensity": cv_m["combat_intensity"],
+                        "fight_confidence": conf_res["confidence"],
+                        "enemy_hero_count": hp_tr["tracked_enemy_count"],
+                        "enemy_hp_pixels": int(cv_m["total_enemy_hp_pixels"]),
+                        "enemy_hp_dropped": hp_tr["enemy_hp_reduced"],
+                        "player_hp_reduced": cv_m["player_hp_reduced"],
                         "motion_score": cv_m["motion_score"],
                         "flash_score": cv_m["flash_score"],
                         "banner_active": ocr_res["banner_active"],
                         "events": ocr_res["events"],
-                        "kda": list(curr_kda) if curr_kda else None,
-                        "kda_kill_inc": kda_kill_inc,
-                        "kda_assist_inc": kda_assist_inc,
+                        "kda": list(kda_res["confirmed_kda"]) if kda_res["confirmed_kda"] else None,
+                        "kda_kill_inc": kda_res["kill_confirmed"],
+                        "kda_assist_inc": kda_res["assist_confirmed"],
+                        "kda_death_inc": kda_res["death_confirmed"],
                         "jump_dx": cv_m["jump_dx"],
                         "jump_dy": cv_m["jump_dy"],
                         "wanwan_cx": cv_m["wanwan_cx"],

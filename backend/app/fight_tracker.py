@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+"""
+Temporal fight detection trackers & confidence scoring for MLBB Wanwan POV:
+1. KDATracker: Tracks top-right (K, D, A) across consecutive frames with OCR glitch/blur
+   filtering and deduplication so the same KDA change is never counted twice.
+2. EnemyHPBarTracker: Tracks individual enemy hero red HP bars across consecutive frames,
+   handling moving enemies and detecting per-hero HP reduction.
+3. compute_fight_confidence: Combines KDA changes, enemy HP reduction, player HP reduction,
+   player attack/skill/cooldown evidence, and visual banners into a single 0..1 confidence score.
+"""
+
+from typing import Any, Dict, List, Optional, Tuple
+import math
+
+FIGHT_CONFIDENCE_THRESHOLD = 0.55
+
+
+class KDATracker:
+    """
+    Tracks (Kills, Deaths, Assists) across consecutive frames.
+    - Rejects blurry/None OCR frames without losing state.
+    - Rejects impossible OCR jumps (decreases or > +2 in a single step).
+    - Requires 2 consistent readings (or 1 reading when corroborated by a visual banner)
+      before confirming a KDA increment, and never counts the same increment twice.
+    """
+
+    def __init__(self) -> None:
+        self.confirmed: Optional[Tuple[int, int, int]] = None
+        self._pending: Optional[Tuple[int, int, int]] = None
+        self._pending_count: int = 0
+        self.total_kill_changes: int = 0
+        self.total_death_changes: int = 0
+        self.total_assist_changes: int = 0
+
+    def update(
+        self,
+        reading: Optional[Tuple[int, int, int]],
+        corroborated_by_banner: bool = False,
+    ) -> Dict[str, Any]:
+        out = {
+            "confirmed_kda": self.confirmed,
+            "kill_confirmed": False,
+            "death_confirmed": False,
+            "assist_confirmed": False,
+            "ocr_rejected": False,
+        }
+        if reading is None:
+            return out
+
+        k, d, a = reading
+        if not (0 <= k <= 60 and 0 <= d <= 40 and 0 <= a <= 60):
+            out["ocr_rejected"] = True
+            return out
+
+        # Initialize baseline once we see 2 consistent readings (or first valid reading if 0/0/0)
+        if self.confirmed is None:
+            if reading == (0, 0, 0) or corroborated_by_banner:
+                self.confirmed = reading
+                self._pending = None
+                self._pending_count = 0
+                out["confirmed_kda"] = self.confirmed
+                return out
+            if self._pending == reading:
+                self._pending_count += 1
+                if self._pending_count >= 2:
+                    self.confirmed = reading
+                    self._pending = None
+                    self._pending_count = 0
+                    out["confirmed_kda"] = self.confirmed
+            else:
+                self._pending = reading
+                self._pending_count = 1
+            return out
+
+        ck, cd, ca = self.confirmed
+        dk, dd, da = k - ck, d - cd, a - ca
+
+        # Reject impossible OCR glitches (decreases or huge single-frame jumps)
+        if dk < 0 or dd < 0 or da < 0 or dk > 2 or dd > 1 or da > 2:
+            out["ocr_rejected"] = True
+            return out
+
+        # No change
+        if dk == 0 and dd == 0 and da == 0:
+            self._pending = None
+            self._pending_count = 0
+            return out
+
+        # Confirm change immediately if corroborated by visual banner, else require 2 consecutive frames
+        if corroborated_by_banner:
+            confirm_now = True
+        elif self._pending == reading:
+            self._pending_count += 1
+            confirm_now = self._pending_count >= 2
+        else:
+            self._pending = reading
+            self._pending_count = 1
+            confirm_now = False
+
+        if confirm_now:
+            self.confirmed = reading
+            self._pending = None
+            self._pending_count = 0
+            out["confirmed_kda"] = self.confirmed
+            if dk > 0:
+                out["kill_confirmed"] = True
+                self.total_kill_changes += dk
+            if dd > 0:
+                out["death_confirmed"] = True
+                self.total_death_changes += dd
+            if da > 0:
+                out["assist_confirmed"] = True
+                self.total_assist_changes += da
+
+        return out
+
+
+class EnemyHPBarTracker:
+    """
+    Temporally tracks individual enemy hero red HP bars across consecutive frames.
+    Handles moving enemies via nearest-neighbor centroid matching and detects
+    per-hero HP reduction without relying on a single frame.
+    """
+
+    def __init__(self, max_match_dist_ratio: float = 0.14) -> None:
+        self.max_match_dist_ratio = max_match_dist_ratio
+        self._tracks: List[Dict[str, Any]] = []
+        self._next_id: int = 1
+
+    def update(
+        self,
+        bars: List[Tuple[int, int, int, int, int]],
+        frame_w: int,
+    ) -> Dict[str, Any]:
+        """
+        Update tracker with current frame's detected enemy hero bars: [(x, y, bw, bh, red_px)].
+        Returns:
+        - tracked_enemy_count: number of active tracked enemy heroes
+        - persistent_enemy_count: enemies seen for >= 2 consecutive frames
+        - enemy_hp_reduced: True if any tracked enemy hero's red HP pixels dropped significantly
+        - max_hp_drop_ratio: largest relative HP drop observed this frame (0..1)
+        """
+        max_dist = max(40.0, float(frame_w) * self.max_match_dist_ratio)
+        used_prev: set[int] = set()
+        next_tracks: List[Dict[str, Any]] = []
+        enemy_hp_reduced = False
+        max_drop_ratio = 0.0
+
+        for (x, y, bw, bh, red_px) in bars:
+            cx = x + bw / 2.0
+            cy = y + bh / 2.0
+            best_idx = -1
+            best_d = max_dist
+
+            for idx, tr in enumerate(self._tracks):
+                if idx in used_prev:
+                    continue
+                d = math.hypot(cx - tr["cx"], cy - tr["cy"])
+                if d <= best_d:
+                    best_d = d
+                    best_idx = idx
+
+            if best_idx >= 0:
+                used_prev.add(best_idx)
+                prev = self._tracks[best_idx]
+                prev_px = prev["red_px"]
+                # Detect genuine HP reduction on this specific enemy hero
+                if prev_px > 0 and (red_px < prev_px * 0.90 or (prev_px - red_px) >= 60):
+                    enemy_hp_reduced = True
+                    drop = max(0.0, (prev_px - red_px) / float(prev_px))
+                    max_drop_ratio = max(max_drop_ratio, round(drop, 3))
+                next_tracks.append({
+                    "id": prev["id"],
+                    "cx": cx,
+                    "cy": cy,
+                    "bw": bw,
+                    "bh": bh,
+                    "red_px": red_px,
+                    "frames_seen": prev["frames_seen"] + 1,
+                })
+            else:
+                tid = self._next_id
+                self._next_id += 1
+                next_tracks.append({
+                    "id": tid,
+                    "cx": cx,
+                    "cy": cy,
+                    "bw": bw,
+                    "bh": bh,
+                    "red_px": red_px,
+                    "frames_seen": 1,
+                })
+
+        self._tracks = next_tracks
+        persistent = sum(1 for t in self._tracks if t["frames_seen"] >= 2)
+        return {
+            "tracked_enemy_count": len(self._tracks),
+            "persistent_enemy_count": persistent,
+            "enemy_hp_reduced": enemy_hp_reduced,
+            "max_hp_drop_ratio": max_drop_ratio,
+        }
+
+
+def compute_fight_confidence(
+    *,
+    kda_kill: bool = False,
+    kda_assist: bool = False,
+    kda_death: bool = False,
+    verified_banner: bool = False,
+    enemy_hero_count: int = 0,
+    persistent_enemy_count: int = 0,
+    enemy_hp_reduced: bool = False,
+    player_hp_reduced: bool = False,
+    player_attack_active: bool = False,
+    skill_cooldown_changed: bool = False,
+    damage_indicator_active: bool = False,
+) -> Dict[str, Any]:
+    """
+    Combine all combat evidence into a 0..1 confidence score.
+    - KDA kill/assist/death or verified banner -> strong fight confirmation.
+    - Enemy hero HP reduction + player attack/skill/damage -> likely fight (even if nobody dies).
+    - Player HP reduction + nearby enemy hero -> possible fight (ambush/failed attack).
+    - Nearby enemy hero with NO player participation -> low score (excluded).
+    """
+    score = 0.0
+    reasons: List[str] = []
+
+    if kda_kill or kda_assist or verified_banner:
+        score = max(score, 0.90)
+        reasons.append("kda_or_banner_kill_assist")
+    if kda_death:
+        score = max(score, 0.80)
+        reasons.append("kda_death")
+
+    player_participating = player_attack_active or skill_cooldown_changed or damage_indicator_active
+
+    if enemy_hero_count >= 1:
+        if enemy_hp_reduced and player_participating:
+            score = max(score, 0.78)
+            reasons.append("enemy_hp_reduced_with_player_attack")
+        elif player_hp_reduced:
+            score = max(score, 0.68)
+            reasons.append("player_damaged_near_enemy_hero")
+        elif persistent_enemy_count >= 1 and player_attack_active and (skill_cooldown_changed or damage_indicator_active):
+            score = max(score, 0.62)
+            reasons.append("sustained_enemy_hero_with_player_skills")
+        else:
+            # Enemy hero visible, but no player participation -> do not save unrelated fight
+            score = max(score, 0.20)
+            reasons.append("enemy_hero_without_player_participation")
+
+    is_fight = score >= FIGHT_CONFIDENCE_THRESHOLD
+    return {
+        "confidence": round(min(1.0, score), 3),
+        "is_fight": is_fight,
+        "player_participating": player_participating or player_hp_reduced or kda_kill or kda_assist or kda_death,
+        "reasons": reasons,
+    }

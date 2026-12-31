@@ -111,3 +111,50 @@ def test_real_small_assist_portrait_validation():
     assert wanwan_assist_res["matched"] is True, f"Small Wanwan assist portrait not matched: {wanwan_assist_res}"
     events = verify_banner_ownership("an ally has slain an enemy", {"matched": False, "uncertain": False, "score": 0.2}, wanwan_assist_res)
     assert any(e["type"] == "assist" and e["verified_visual"] is True for e in events)
+
+
+def test_1080p_enemy_hero_hp_bar_excludes_minions_and_bosses():
+    import numpy as np
+    from app.cv_analyzer import detect_enemy_hero_hp_bars
+
+    # 1920x1080 synthetic playfield frame
+    frame = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
+    # 1. Minion bar (too narrow/thin: 40x6) -> MUST be excluded
+    cv2.rectangle(frame, (500, 400), (540, 406), (30, 30, 220), -1)
+    # 2. Turtle/Lord wide boss bar (320x18) -> MUST be excluded
+    cv2.rectangle(frame, (700, 300), (1020, 318), (20, 20, 20), -1)
+    cv2.rectangle(frame, (704, 303), (1016, 315), (30, 30, 225), -1)
+    # 3. Genuine enemy hero HP bar (130x14 with dark frame + level badge) -> MUST be detected
+    cv2.rectangle(frame, (870, 514), (1035, 540), (20, 20, 20), -1)
+    cv2.rectangle(frame, (900, 520), (1030, 534), (35, 35, 230), -1)
+
+    res = detect_enemy_hero_hp_bars(frame)
+    assert res["enemy_hero_count"] == 1, res
+    bx, by, bw, bh, _ = res["bars"][0]
+    assert 880 <= bx <= 920 and 510 <= by <= 540
+
+
+@pytest.mark.skipif(not HAS_SHOTS, reason="Real MLBB screenshots not present")
+def test_real_gameplay_enemy_hero_hp_bars():
+    from app.cv_analyzer import detect_enemy_hero_hp_bars
+
+    # Frames with visible enemy hero red HP bars in playfield (including top-edge enemy hero on 11-09-15)
+    for name in (
+        "Screenshot_2026-12-31-11-19-07-212_com.google.android.apps.nbu.files.jpg",  # Kazutora enemy hero
+        "Screenshot_2026-12-31-11-09-15-398_com.google.android.apps.nbu.files.jpg",  # AniketBajrangi near top edge
+        "Screenshot_2026-12-31-11-09-25-457_com.google.android.apps.nbu.files.jpg",
+        "Screenshot_2026-12-31-11-14-07-389_com.google.android.apps.nbu.files.jpg",
+    ):
+        img = cv2.imread(str(SHOT_DIR / name))
+        res = detect_enemy_hero_hp_bars(img)
+        assert res["enemy_hero_count"] >= 1, f"Missed enemy hero HP bar on {name}: {res}"
+
+    # Frames with NO enemy hero red HP bar (K.O. PERFECT red overlay, Victory, Scoreboard)
+    for name in (
+        "Screenshot_2026-12-31-11-08-23-546_com.google.android.apps.nbu.files.jpg",
+        "Screenshot_2026-12-31-11-14-40-744_com.google.android.apps.nbu.files.jpg",
+        "Screenshot_2026-12-31-11-14-53-029_com.google.android.apps.nbu.files.jpg",
+    ):
+        img = cv2.imread(str(SHOT_DIR / name))
+        res = detect_enemy_hero_hp_bars(img)
+        assert res["enemy_hero_count"] == 0, f"False positive enemy hero HP bar on {name}: {res}"

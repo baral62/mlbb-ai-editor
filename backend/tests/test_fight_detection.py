@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+"""
+Comprehensive validation tests for temporal KDA tracking, per-hero HP bar tracking,
+player participation confidence scoring, negative cases (minions, jungle, turrets,
+bosses, nearby non-participating fights), and OCR blur/glitch resilience.
+"""
+
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.analyzer import extract_wanwan_fights_from_samples  # noqa: E402
+from app.cv_analyzer import detect_enemy_hero_hp_bars  # noqa: E402
+from app.fight_tracker import (  # noqa: E402
+    EnemyHPBarTracker,
+    KDATracker,
+    compute_fight_confidence,
+)
+from app.timeline import consolidate_clips, find_main_overlaps  # noqa: E402
+
+
+def test_kda_tracker_kill_assist_death_dedup_and_ocr_glitch_resilience():
+    tr = KDATracker()
+    # Baseline 0/0/0
+    r0 = tr.update((0, 0, 0))
+    assert r0["confirmed_kda"] == (0, 0, 0)
+    assert not r0["kill_confirmed"] and not r0["assist_confirmed"] and not r0["death_confirmed"]
+
+    # Blurry / obstructed HUD frames (None) and impossible OCR glitch (9, 0, 0) -> rejected
+    assert tr.update(None)["confirmed_kda"] == (0, 0, 0)
+    glitch = tr.update((9, 0, 0))
+    assert glitch["ocr_rejected"] is True
+    assert glitch["kill_confirmed"] is False
+
+    # Personal kill: 0/0/0 -> 1/0/0 confirmed on 2nd consistent frame, never double-counted on 3rd
+    assert tr.update((1, 0, 0))["kill_confirmed"] is False
+    r_kill = tr.update((1, 0, 0))
+    assert r_kill["kill_confirmed"] is True
+    assert tr.update((1, 0, 0))["kill_confirmed"] is False  # no double count
+
+    # Personal assist: 1/0/0 -> 1/0/1 (corroborated by banner -> immediate, never double-counted)
+    r_ast = tr.update((1, 0, 1), corroborated_by_banner=True)
+    assert r_ast["assist_confirmed"] is True
+    assert tr.update((1, 0, 1))["assist_confirmed"] is False
+
+    # Personal death: 1/0/1 -> 1/1/1
+    assert tr.update((1, 1, 1))["death_confirmed"] is False
+    r_death = tr.update((1, 1, 1))
+    assert r_death["death_confirmed"] is True
+    assert tr.total_kill_changes == 1
+    assert tr.total_assist_changes == 1
+    assert tr.total_death_changes == 1
+
+
+def test_enemy_hp_bar_tracker_moving_enemy_and_hp_reduction():
+    tracker = EnemyHPBarTracker()
+    # Frame 1: enemy hero at x=600, y=400, red_px=1400
+    r1 = tracker.update([(600, 400, 120, 14, 1400)], frame_w=1920)
+    assert r1["tracked_enemy_count"] == 1
+    assert r1["persistent_enemy_count"] == 0
+    assert r1["enemy_hp_reduced"] is False
+
+    # Frame 2: same enemy moved right/down to x=670, y=420 and took damage (red_px=950)
+    r2 = tracker.update([(670, 420, 95, 14, 950)], frame_w=1920)
+    assert r2["tracked_enemy_count"] == 1
+    assert r2["persistent_enemy_count"] == 1
+    assert r2["enemy_hp_reduced"] is True
+    assert r2["max_hp_drop_ratio"] > 0.25
+
+
+def test_partial_low_hp_and_screen_edge_enemy_hero_detected_while_negatives_excluded():
+    frame = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
+
+    # 1. Partial low-HP enemy hero bar near left-middle screen edge (x=220, y=500):
+    #    dark empty hero bar frame 130x18 with 50x12 red sliver remaining -> MUST be detected
+    cv2.rectangle(frame, (200, 496), (345, 520), (20, 20, 20), -1)
+    cv2.rectangle(frame, (220, 502), (270, 514), (35, 35, 230), -1)
+
+    # 2. Negative: Minion bar (38x5, no hero frame) -> excluded
+    cv2.rectangle(frame, (700, 600), (738, 605), (30, 30, 220), -1)
+
+    # 3. Negative: Jungle monster / Turtle / Lord wide boss bar (310x18) -> excluded
+    cv2.rectangle(frame, (800, 260), (1120, 282), (20, 20, 20), -1)
+    cv2.rectangle(frame, (805, 263), (1115, 279), (30, 30, 225), -1)
+
+    # 4. Negative: Bottom-right K.O. / skill red overlay (inside masked HUD) -> excluded
+    cv2.rectangle(frame, (1400, 820), (1530, 834), (35, 35, 230), -1)
+
+    res = detect_enemy_hero_hp_bars(frame)
+    assert res["enemy_hero_count"] == 1, res
+
+
+def test_confidence_scoring_fights_vs_non_participating_fights():
+    # 1. Unsuccessful / nobody-dies fight: enemy HP reduced + player attack -> MUST detect
+    nobody_dies = compute_fight_confidence(
+        enemy_hero_count=1,
+        persistent_enemy_count=1,
+        enemy_hp_reduced=True,
+        player_attack_active=True,
+    )
+    assert nobody_dies["is_fight"] is True
+
+    # 2. Player damaged near enemy hero (ambush / failed attack) -> MUST detect
+    player_hit = compute_fight_confidence(
+        enemy_hero_count=1,
+        player_hp_reduced=True,
+    )
+    assert player_hit["is_fight"] is True
+
+    # 3. Nearby fight between OTHER players WITHOUT player participation -> MUST exclude
+    other_players = compute_fight_confidence(
+        enemy_hero_count=2,
+        persistent_enemy_count=2,
+        enemy_hp_reduced=True,
+        player_attack_active=False,
+        skill_cooldown_changed=False,
+        damage_indicator_active=False,
+        player_hp_reduced=False,
+    )
+    assert other_players["is_fight"] is False
+
+    # 4. Personal death confirmed via KDA -> MUST detect
+    death_fight = compute_fight_confidence(kda_death=True)
+    assert death_fight["is_fight"] is True
+
+
+def test_nobody_dies_and_death_fights_generate_chronological_merged_clips():
+    samples = [
+        {"t": float(t), "combat_intensity": 0.05, "fight_confidence": 0.0, "banner_active": False, "events": []}
+        for t in range(0, 120)
+    ]
+    # Unsuccessful fight (nobody dies) at 20..22s
+    for t in (20, 21, 22):
+        samples[t]["fight_confidence"] = 0.78
+    # Another fight 8s later (35..36s) -> gap after 5s padding overlaps / <=10s -> merges cleanly
+    samples[35]["kda_death_inc"] = True
+    # Separate assist fight at 90s
+    samples[90]["kda_assist_inc"] = True
+
+    raw = extract_wanwan_fights_from_samples(samples, duration=120.0)
+    clips = consolidate_clips(raw, duration=120.0, merge_gap_sec=10.0)
+    assert len(clips) == 2
+    assert clips[0]["source_start"] <= 15.0 and clips[0]["source_end"] >= 40.0
+    assert clips[1]["source_start"] <= 85.0 and clips[1]["source_end"] >= 95.0
+    assert find_main_overlaps(clips) == []
