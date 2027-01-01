@@ -647,8 +647,13 @@ def analyze_video_full(
                         skill_cooldown_changed=cv_m["skill_cooldown_changed"],
                         damage_indicator_active=cv_m["damage_indicator_active"],
                     )
-                    # Ignore combat signals during death countdown (after initial death frame)
+                    # Ignore combat signals & suppress dead-camera enemy hero tracking during death countdown
+                    # (preserving the initial death_confirmed frame so death transition detection is unaffected)
                     if dr_res["is_dead"] and not dr_res["death_confirmed"]:
+                        hp_tracker._tracks.clear()
+                        hp_tr["tracked_enemy_count"] = 0
+                        hp_tr["persistent_enemy_count"] = 0
+                        hp_tr["enemy_hp_reduced"] = False
                         conf_res["confidence"] = 0.0
                         conf_res["is_fight"] = False
 

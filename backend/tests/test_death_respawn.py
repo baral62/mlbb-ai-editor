@@ -370,3 +370,55 @@ def test_9_death_replay_text_without_countdown_confirms_death_and_noise_rejected
     assert r_resp["respawn_timestamp"] == 162.0
 
 
+def test_10_dead_state_suppresses_enemy_tracking_and_clears_stale_tracks_after_respawn():
+    from app.diagnostic_enricher import enrich_frame_signals
+    from app.fight_tracker import EnemyHPBarTracker
+
+    # Build a synthetic death frame that ALSO has a visible enemy hero HP bar (death camera spectating)
+    dead_with_enemy = _make_death_screen_frame("View Death Replay", "18", w=1280, h=720)
+    cv2.putText(dead_with_enemy, "EnemyHero", (400, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 1)
+    cv2.rectangle(dead_with_enemy, (370, 215), (510, 238), (20, 20, 20), -1)
+    cv2.putText(dead_with_enemy, "12", (374, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 2)
+    cv2.rectangle(dead_with_enemy, (398, 220), (505, 232), (35, 35, 230), -1)
+
+    hp_tr = EnemyHPBarTracker()
+    dr_tr = DeathRespawnTracker(confirm_frames=2)
+
+    # 1. Initial death-confirmation frame (t=546): enters DEAD cleanly
+    sig0, st = enrich_frame_signals(dead_with_enemy, 546.0, hp_tracker=hp_tr, death_tracker=dr_tr, fast_mode=False)
+    assert sig0["player_dead"] is True
+
+    # 2. Subsequent dead-camera frame (t=551) with enemy hero visible -> MUST suppress enemy tracking & clear stale tracks
+    sig1, st = enrich_frame_signals(dead_with_enemy, 551.0, prev_cv_state=st, hp_tracker=hp_tr, death_tracker=dr_tr, fast_mode=False)
+    assert sig1["player_dead"] is True
+    assert sig1["enemy_hero_count"] == 0
+    assert sig1["enemy_hp_dropped"] is False
+    assert sig1["target_type"] == "unknown"
+    assert hp_tr._tracks == []
+
+    # 3. After respawn (2 consecutive alive frames), normal enemy hero tracking resumes cleanly with NO stale track
+    alive_with_enemy = np.full((720, 1280, 3), (60, 95, 55), dtype=np.uint8)
+    # Player own green HP bar + active bottom-center Recall/Regen controls
+    cv2.rectangle(alive_with_enemy, (590, 310), (690, 322), (35, 225, 45), -1)
+    cv2.rectangle(alive_with_enemy, (570, 590), (710, 660), (220, 180, 40), -1)
+    # Enemy hero HP bar at same position as dead-camera enemy
+    cv2.putText(alive_with_enemy, "EnemyHero", (400, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 1)
+    cv2.rectangle(alive_with_enemy, (370, 215), (510, 238), (20, 20, 20), -1)
+    cv2.putText(alive_with_enemy, "12", (374, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 2)
+    cv2.rectangle(alive_with_enemy, (398, 220), (505, 232), (35, 35, 230), -1)
+
+    # Frame 1 of respawn (still pending confirmation -> dead=True, suppressed)
+    s_r1, st = enrich_frame_signals(alive_with_enemy, 565.0, prev_cv_state=st, hp_tracker=hp_tr, death_tracker=dr_tr, fast_mode=True)
+    assert s_r1["player_dead"] is True
+    assert s_r1["enemy_hero_count"] == 0
+
+    # Frame 2 of respawn -> respawn confirmed, normal enemy hero tracking resumes fresh (no stale drop)
+    s_r2, st = enrich_frame_signals(alive_with_enemy, 566.0, prev_cv_state=st, hp_tracker=hp_tr, death_tracker=dr_tr, fast_mode=True)
+    assert s_r2["player_dead"] is False
+    assert s_r2["player_respawn"] is True
+    assert s_r2["enemy_hero_count"] == 1
+    assert s_r2["enemy_hp_dropped"] is False
+    assert s_r2["target_type"] == "enemy_hero"
+
+
+

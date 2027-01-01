@@ -164,13 +164,23 @@ def enrich_frame_signals(
             recall_regen_active=alive_sig["recall_regen_active"],
         )
         player_dead = bool(dr_res["is_dead"])
+        death_confirmed_now = bool(dr_res["death_confirmed"])
         player_respawn = bool(dr_res["respawn_confirmed"])
     else:
         player_dead = bool(
             death_ov["death_overlay_confirmed"]
             or (death_ov["death_replay_text"] and not alive_sig["player_own_hp_bar_visible"])
         )
+        death_confirmed_now = False
         player_respawn = False
+
+    # Suppress dead-camera enemy hero tracking while player is dead (after initial death frame)
+    # and clear hp_tracker state so stale dead-camera tracks cannot carry into respawn frames.
+    if player_dead and not death_confirmed_now:
+        eh_count = 0
+        eh_dropped = False
+        if hp_tracker is not None:
+            hp_tracker._tracks.clear()
 
     # Do NOT invent target_type: current CV only detects enemy hero HP bars;
     # minions, jungle monsters, and turrets are not classified separately.
