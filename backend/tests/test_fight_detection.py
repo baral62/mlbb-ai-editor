@@ -150,3 +150,36 @@ def test_nobody_dies_and_death_fights_generate_chronological_merged_clips():
     assert clips[0]["source_start"] <= 15.0 and clips[0]["source_end"] >= 40.0
     assert clips[1]["source_start"] <= 85.0 and clips[1]["source_end"] >= 95.0
     assert find_main_overlaps(clips) == []
+
+
+def test_no_381s_megaclip_during_laning_and_no_full_video_fallback():
+    # 6-minute (360s) laning/roaming match where combat_intensity is 0.28-0.58 continuously
+    # (enemy laner visible, walking/farming), but fight_confidence is only 0.20 (no HP drop/KDA/banner),
+    # except for 2 real fights at t=60..64s and t=240..245s.
+    samples = [
+        {
+            "t": float(t),
+            "combat_intensity": 0.56 if t % 5 == 0 else 0.28,
+            "fight_confidence": 0.20,
+            "banner_active": False,
+            "events": [],
+        }
+        for t in range(0, 360)
+    ]
+    for t in range(60, 65):
+        samples[t]["fight_confidence"] = 0.78
+    for t in range(240, 246):
+        samples[t]["fight_confidence"] = 0.80
+
+    raw = extract_wanwan_fights_from_samples(samples, duration=360.0)
+    clips = consolidate_clips(raw, duration=360.0, merge_gap_sec=10.0)
+    assert len(clips) == 2, f"Expected 2 tight fight clips, got {len(clips)}: {clips}"
+    assert clips[0]["source_start"] == 55.0 and clips[0]["source_end"] == 69.0
+    assert clips[1]["source_start"] == 235.0 and clips[1]["source_end"] == 250.0
+
+    # Zero confirmed fights -> MUST return [] (never a full-video fallback clip)
+    no_fight_samples = [
+        {"t": float(t), "combat_intensity": 0.58, "fight_confidence": 0.20, "banner_active": False, "events": []}
+        for t in range(0, 360)
+    ]
+    assert extract_wanwan_fights_from_samples(no_fight_samples, duration=360.0) == []

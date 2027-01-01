@@ -172,53 +172,63 @@ def extract_wanwan_fights_from_samples(
                 "combat_start": t,
                 "combat_end": t,
                 "banner_end": banner_end,
+                "reason": f"verified_banner:{ev_type}",
             })
 
     # A2) Confirmed KDA changes (personal kill, assist, or death)
     for s in ordered:
         if s.get("kda_kill_inc") or s.get("kda_assist_inc") or s.get("kda_death_inc"):
             t = float(s["t"])
+            tag = "kda_kill" if s.get("kda_kill_inc") else ("kda_assist" if s.get("kda_assist_inc") else "kda_death")
             raw_windows.append({
                 "combat_start": t,
                 "combat_end": t,
                 "banner_end": t,
+                "reason": tag,
             })
 
-    # B) Active Wanwan enemy hero combat windows (confidence-scored or high combat_intensity, even if nobody dies)
+    # B) Active Wanwan enemy hero combat windows (strictly gated by fight_confidence when present)
     in_fight = False
     f_start = 0.0
     f_end = 0.0
-    peak_intensity = 0.0
+    peak_score = 0.0
     for s in ordered:
         if s.get("resampled"):
             continue
         t = float(s["t"])
-        ci = float(s.get("combat_intensity", 0.0))
-        conf = float(s.get("fight_confidence", 0.0))
-        eff = max(ci, conf)
-        if eff >= FIGHT_CONFIDENCE_THRESHOLD or ci >= COMBAT_ACTIVE_THRESHOLD:
+        if "fight_confidence" in s:
+            score = float(s.get("fight_confidence", 0.0))
+            is_active = score >= FIGHT_CONFIDENCE_THRESHOLD
+        else:
+            # Backward compatibility for synthetic unit-test samples without fight_confidence
+            score = float(s.get("combat_intensity", 0.0))
+            is_active = score >= COMBAT_ACTIVE_THRESHOLD
+
+        if is_active:
             if not in_fight:
                 in_fight = True
                 f_start = t
                 f_end = t
-                peak_intensity = eff
+                peak_score = score
             else:
                 f_end = t
-                peak_intensity = max(peak_intensity, eff)
+                peak_score = max(peak_score, score)
         else:
             if in_fight:
-                if (f_end - f_start) >= 1.5 or peak_intensity >= 0.55:
+                if (f_end - f_start) >= 1.5 or peak_score >= 0.65:
                     raw_windows.append({
                         "combat_start": f_start,
                         "combat_end": f_end,
                         "banner_end": f_end,
+                        "reason": f"enemy_hero_combat(conf={peak_score:.2f})",
                     })
                 in_fight = False
-    if in_fight and ((f_end - f_start) >= 1.5 or peak_intensity >= 0.55):
+    if in_fight and ((f_end - f_start) >= 1.5 or peak_score >= 0.65):
         raw_windows.append({
             "combat_start": f_start,
             "combat_end": f_end,
             "banner_end": f_end,
+            "reason": f"enemy_hero_combat(conf={peak_score:.2f})",
         })
 
     if not raw_windows:
@@ -229,16 +239,24 @@ def extract_wanwan_fights_from_samples(
         c_start = float(w["combat_start"])
         c_end = float(w["combat_end"])
         b_end = float(w["banner_end"])
+        reason = str(w.get("reason") or "confirmed_fight")
 
-        # Extend combat_start earlier if continuous approach/skirmish activity precedes it
+        # Extend combat_start earlier by AT MOST 5s if high-confidence approach precedes it
         ext_start = c_start
         for s in reversed(ordered):
+            if s.get("resampled"):
+                continue
             st = float(s["t"])
             if st >= ext_start:
                 continue
-            if ext_start - st > 2.0:
+            if ext_start - st > 2.0 or (c_start - st) > 5.0:
                 break
-            if float(s.get("combat_intensity", 0.0)) >= COMBAT_APPROACH_THRESHOLD:
+            if "fight_confidence" in s:
+                if float(s.get("fight_confidence", 0.0)) >= 0.45:
+                    ext_start = st
+                else:
+                    break
+            elif float(s.get("combat_intensity", 0.0)) >= COMBAT_ACTIVE_THRESHOLD:
                 ext_start = st
             else:
                 break
@@ -258,6 +276,27 @@ def extract_wanwan_fights_from_samples(
         if src_end <= src_start:
             continue
 
+        # Safety validation: reject any single raw clip with > 25s continuous non-combat inside it
+        clip_dur = src_end - src_start
+        if clip_dur > 45.0:
+            win_s = [s for s in ordered if not s.get("resampled") and src_start <= float(s["t"]) <= src_end]
+            combat_secs = sum(
+                1 for s in win_s
+                if float(s.get("fight_confidence", s.get("combat_intensity", 0.0))) >= COMBAT_ACTIVE_THRESHOLD
+                or s.get("kda_kill_inc") or s.get("kda_assist_inc") or s.get("kda_death_inc")
+                or any(e.get("verified_visual") for e in (s.get("events") or []))
+            )
+            if win_s and (combat_secs / len(win_s)) < 0.15:
+                logger.warning(
+                    "Rejected low-combat clip %.2fs-%.2fs (combat_secs=%d/%d, reason=%s)",
+                    src_start, src_end, combat_secs, len(win_s), reason,
+                )
+                continue
+
+        logger.info(
+            "Fight clip candidate: source=%.2fs-%.2fs combat=%.2fs-%.2fs banner_end=%.2fs reason=%s",
+            src_start, src_end, ext_start, c_end, b_end, reason,
+        )
         clips.append({
             "id": str(uuid.uuid4())[:8],
             "index": 1,
@@ -266,6 +305,7 @@ def extract_wanwan_fights_from_samples(
             "combat_start": round(ext_start, 2),
             "combat_end": round(c_end, 2),
             "banner_end": round(b_end, 2),
+            "detection_reason": reason,
             "enabled": True,
             "comment": "",
             "entry_signature": _find_nearest_sample(ordered, src_start),
