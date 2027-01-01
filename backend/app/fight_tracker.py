@@ -285,11 +285,13 @@ class DeathRespawnTracker:
     - If confirmation is unreliable, remains DEAD / unconfirmed.
     """
 
-    def __init__(self, confirm_frames: int = 2) -> None:
+    def __init__(self, confirm_frames: int = 2, countdown_tolerance_sec: float = 2.0) -> None:
         self.state: str = "ALIVE"
         self.confirm_frames = max(2, int(confirm_frames))
+        self.countdown_tolerance_sec = float(countdown_tolerance_sec)
         self.death_timestamp: Optional[float] = None
         self.last_countdown: Optional[int] = None
+        self.last_countdown_t: Optional[float] = None
         self._alive_streak: int = 0
         self._first_alive_ts: Optional[float] = None
         self.confirmed_intervals: List[Tuple[float, Optional[float]]] = []
@@ -308,12 +310,14 @@ class DeathRespawnTracker:
         death_confirmed_now = False
         respawn_confirmed_now = False
         countdown_decreasing = False
+        countdown_rejected = False
 
         if self.state == "ALIVE":
             if death_overlay_confirmed or kda_death_inc:
                 self.state = "DEAD"
                 self.death_timestamp = float(t)
                 self.last_countdown = respawn_countdown
+                self.last_countdown_t = float(t) if respawn_countdown is not None else None
                 self._alive_streak = 0
                 self._first_alive_ts = None
                 self.confirmed_intervals.append((float(t), None))
@@ -321,13 +325,21 @@ class DeathRespawnTracker:
         else:
             # Currently DEAD
             if death_overlay_confirmed or (respawn_countdown is not None and respawn_countdown >= 1):
-                # Track decreasing countdown values
+                # Validate countdown temporally against elapsed time (±2s tolerance);
+                # never let a noisy OCR reading overwrite the last valid countdown.
                 if respawn_countdown is not None:
-                    if self.last_countdown is None or respawn_countdown <= self.last_countdown:
-                        countdown_decreasing = (
-                            self.last_countdown is not None and respawn_countdown < self.last_countdown
-                        )
+                    if self.last_countdown is None or self.last_countdown_t is None:
                         self.last_countdown = respawn_countdown
+                        self.last_countdown_t = float(t)
+                    else:
+                        elapsed = max(0.0, float(t) - self.last_countdown_t)
+                        expected = self.last_countdown - elapsed
+                        if abs(respawn_countdown - expected) <= self.countdown_tolerance_sec:
+                            countdown_decreasing = respawn_countdown < self.last_countdown
+                            self.last_countdown = respawn_countdown
+                            self.last_countdown_t = float(t)
+                        else:
+                            countdown_rejected = True
                 # Still dead — reset any partial respawn streak
                 self._alive_streak = 0
                 self._first_alive_ts = None
@@ -347,6 +359,7 @@ class DeathRespawnTracker:
                         respawn_ts = self._first_alive_ts if self._first_alive_ts is not None else float(t)
                         self.state = "ALIVE"
                         self.last_countdown = None
+                        self.last_countdown_t = None
                         self._alive_streak = 0
                         self._first_alive_ts = None
                         if self.confirmed_intervals:
@@ -354,7 +367,7 @@ class DeathRespawnTracker:
                             self.confirmed_intervals[-1] = (td, respawn_ts)
                         respawn_confirmed_now = True
                 else:
-                    # Unreliable confirmation -> remain DEAD / unconfirmed
+                    # Intermittent missing OCR or unreliable confirmation -> remain DEAD, keep last_countdown intact
                     self._alive_streak = 0
                     self._first_alive_ts = None
 
@@ -364,6 +377,7 @@ class DeathRespawnTracker:
             "death_confirmed": death_confirmed_now,
             "respawn_confirmed": respawn_confirmed_now,
             "countdown_decreasing": countdown_decreasing,
+            "countdown_rejected": countdown_rejected,
             "last_countdown": self.last_countdown,
             "respawn_timestamp": self.confirmed_intervals[-1][1] if (respawn_confirmed_now and self.confirmed_intervals) else None,
         }

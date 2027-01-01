@@ -523,12 +523,23 @@ def scan_death_overlay(frame: np.ndarray, fast_mode: bool = False) -> Dict[str, 
                 death_replay_text = True
                 break
 
-    # 2) Detect large numeric respawn countdown directly underneath using low-saturation white-digit filtering
+    # 2) Gate countdown OCR behind confirmed "View Death Replay" text
     respawn_countdown: Optional[int] = None
-    if num_roi.size > 0:
+    if death_replay_text and num_roi.size > 0:
         up_n = cv2.resize(num_roi, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
         hsv_n = cv2.cvtColor(up_n, cv2.COLOR_BGR2HSV)
-        white_num_mask = ((hsv_n[:, :, 1] <= 110) & (hsv_n[:, :, 2] >= 150)).astype(np.uint8) * 255
+        raw_white_mask = ((hsv_n[:, :, 1] <= 110) & (hsv_n[:, :, 2] >= 150)).astype(np.uint8) * 255
+
+        # Filter out small white noise blobs/sparks while preserving valid digits at 2000x923 and 1536x707
+        min_digit_h = max(10, int(up_n.shape[0] * 0.25))
+        n_lbl, lbl_img, stats, _ = cv2.connectedComponentsWithStats(raw_white_mask, connectivity=8)
+        white_num_mask = np.zeros_like(raw_white_mask)
+        for lbl in range(1, n_lbl):
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if bh >= min_digit_h and area >= 30:
+                white_num_mask[lbl_img == lbl] = 255
+
         candidates: List[np.ndarray] = [
             cv2.copyMakeBorder(255 - white_num_mask, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
         ]

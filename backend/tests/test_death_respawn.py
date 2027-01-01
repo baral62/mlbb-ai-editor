@@ -290,3 +290,40 @@ def test_7_real_alive_screenshots_never_false_trigger_death_overlay():
         assert img is not None
         res = scan_death_overlay(img, fast_mode=True)
         assert res["death_overlay_confirmed"] is False, f"False death overlay on {p.name}: {res}"
+
+
+def test_8_temporal_countdown_validation_noisy_and_missing_sequences():
+    # 1. Valid countdown sequence: 26, 25, 24, 23
+    tr = DeathRespawnTracker(confirm_frames=2, countdown_tolerance_sec=2.0)
+    assert tr.update(50.0, death_overlay_confirmed=True, respawn_countdown=26)["last_countdown"] == 26
+    for dt, val in ((51.0, 25), (52.0, 24), (53.0, 23)):
+        r = tr.update(dt, death_overlay_confirmed=True, respawn_countdown=val)
+        assert r["is_dead"] is True
+        assert r["countdown_decreasing"] is True
+        assert r["countdown_rejected"] is False
+        assert r["last_countdown"] == val
+
+    # Missing countdown reading at t=54 followed by valid 21 at t=55 -> stays DEAD and accepts 21
+    r_miss = tr.update(54.0, death_overlay_confirmed=False, respawn_countdown=None)
+    assert r_miss["is_dead"] is True
+    assert r_miss["last_countdown"] == 23
+    r_resume = tr.update(55.0, death_overlay_confirmed=True, respawn_countdown=21)
+    assert r_resume["countdown_rejected"] is False
+    assert r_resume["last_countdown"] == 21
+
+    # Respawn transition resets countdown tracking cleanly
+    tr.update(76.0, player_hero_visible=True, player_own_hp_bar_visible=True, recall_regen_active=True)
+    r_resp = tr.update(77.0, player_hero_visible=True, player_own_hp_bar_visible=True, recall_regen_active=True)
+    assert r_resp["respawn_confirmed"] is True
+    assert tr.last_countdown is None and tr.last_countdown_t is None
+
+    # 2. Noisy sequence on a new death: 19, 1, 41, 1 -> outliers rejected, last_countdown stays 19
+    r_d2 = tr.update(540.0, death_overlay_confirmed=True, respawn_countdown=19)
+    assert r_d2["death_confirmed"] is True
+    assert r_d2["last_countdown"] == 19
+    for dt, noisy in ((541.0, 1), (542.0, 41), (543.0, 1)):
+        rn = tr.update(dt, death_overlay_confirmed=True, respawn_countdown=noisy)
+        assert rn["is_dead"] is True
+        assert rn["countdown_rejected"] is True
+        assert rn["last_countdown"] == 19  # never overwritten by noisy outlier
+
