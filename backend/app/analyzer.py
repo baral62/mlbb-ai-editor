@@ -17,6 +17,7 @@ from .fight_tracker import (
     DeathRespawnTracker,
     EnemyHPBarTracker,
     KDATracker,
+    classify_highlight_event,
     compute_fight_confidence,
 )
 from .ocr_engine import (
@@ -380,6 +381,68 @@ def extract_wanwan_fights_from_samples(
     if in_fight:
         _emit_or_split_window(f_start, f_end, peak_score, f_frames)
 
+    # B2) Separate sustained Enemy Tower Push (medium priority) & Lord/Turtle Boss (high priority) windows
+    # ONLY when there is active player participation and NO allied-only tower/base exclusion.
+    for flag_key, win_reason in (
+        ("objective_boss_detected", "objective_lord_turtle"),
+        ("enemy_tower_detected", "enemy_tower_push"),
+    ):
+        in_obj = False
+        o_start = 0.0
+        o_end = 0.0
+        o_frames = 0
+        for s in ordered:
+            if s.get("resampled"):
+                continue
+            if s.get("player_dead") or s.get("death_overlay_confirmed") or (s.get("respawn_countdown") is not None):
+                if in_obj:
+                    if o_frames >= 2 and (o_end - o_start) >= MIN_SUSTAINED_COMBAT_SEC:
+                        raw_windows.append({
+                            "combat_start": o_start,
+                            "combat_end": o_end,
+                            "banner_end": o_end,
+                            "reason": win_reason,
+                        })
+                    in_obj = False
+                    o_frames = 0
+                continue
+            t = float(s["t"])
+            active_part = bool(
+                s.get("wanwan_attack_active")
+                or float(s.get("combat_intensity", 0.0)) >= OBJECTIVE_PARTICIPATION_THRESHOLD
+            )
+            # Enemy tower push must NOT fire when allied tower/base is the only structure
+            matched = bool(s.get(flag_key)) and active_part
+            if flag_key == "enemy_tower_detected" and int(s.get("enemy_hero_count", 0)) >= 1:
+                matched = False  # Handled as hero fight, not pure tower push
+            if matched:
+                if not in_obj:
+                    in_obj = True
+                    o_start = t
+                    o_end = t
+                    o_frames = 1
+                else:
+                    o_end = t
+                    o_frames += 1
+            else:
+                if in_obj:
+                    if o_frames >= 2 and (o_end - o_start) >= MIN_SUSTAINED_COMBAT_SEC:
+                        raw_windows.append({
+                            "combat_start": o_start,
+                            "combat_end": o_end,
+                            "banner_end": o_end,
+                            "reason": win_reason,
+                        })
+                    in_obj = False
+                    o_frames = 0
+        if in_obj and o_frames >= 2 and (o_end - o_start) >= MIN_SUSTAINED_COMBAT_SEC:
+            raw_windows.append({
+                "combat_start": o_start,
+                "combat_end": o_end,
+                "banner_end": o_end,
+                "reason": win_reason,
+            })
+
     if not raw_windows:
         return []
 
@@ -463,9 +526,52 @@ def extract_wanwan_fights_from_samples(
                 )
                 continue
 
+        # Classify highlight category & priority from window samples
+        core_samples = [
+            s for s in ordered
+            if not s.get("resampled") and (ext_start - 1.0) <= float(s["t"]) <= (max(c_end, b_end) + 1.0)
+        ]
+        max_eh = max((int(s.get("enemy_hero_count", 0)) for s in core_samples), default=0)
+        max_ally = max((int(s.get("ally_hero_count", 0)) for s in core_samples), default=0)
+        has_kda_ka = any(s.get("kda_kill_inc") or s.get("kda_assist_inc") for s in core_samples)
+        has_v_kill = any(
+            e.get("verified_visual") and not e.get("uncertain")
+            and e.get("type") in ("first_blood_wanwan", "personal_kill", "assist")
+            for s in core_samples for e in (s.get("events") or [])
+        )
+        has_v_obj = any(
+            e.get("verified_visual") and not e.get("uncertain")
+            and e.get("type") in ("objective_turtle", "objective_lord")
+            for s in core_samples for e in (s.get("events") or [])
+        )
+        has_enemy_tower = any(s.get("enemy_tower_detected") for s in core_samples)
+        has_allied_tower = any(s.get("allied_tower_detected") for s in core_samples)
+        has_enemy_base = any(s.get("enemy_base_detected") for s in core_samples)
+        has_allied_base = any(s.get("allied_base_detected") for s in core_samples)
+        has_boss = any(s.get("objective_boss_detected") for s in core_samples) or (reason == "objective_lord_turtle")
+
+        hl = classify_highlight_event(
+            is_hero_fight=("enemy_hero_combat" in reason or max_eh >= 1),
+            kda_kill=any(s.get("kda_kill_inc") for s in core_samples) or (reason == "kda_kill"),
+            kda_assist=any(s.get("kda_assist_inc") for s in core_samples) or (reason == "kda_assist"),
+            verified_kill_banner=has_v_kill,
+            enemy_hero_count=max_eh,
+            ally_hero_count=max_ally,
+            player_participating=True,
+            enemy_tower_detected=has_enemy_tower or (reason == "enemy_tower_push"),
+            allied_tower_detected=has_allied_tower,
+            enemy_base_detected=has_enemy_base,
+            allied_base_detected=has_allied_base,
+            objective_boss_detected=has_boss,
+            verified_objective_banner=has_v_obj,
+        )
+        # Explicitly exclude allied-tower / allied-base scenes when there is no enemy hero combat or KDA/banner event
+        if hl["category"] in ("allied_tower", "allied_base") and not (has_kda_ka or has_v_kill or max_eh >= 1):
+            continue
+
         logger.info(
-            "Fight clip candidate: source=%.2fs-%.2fs combat=%.2fs-%.2fs banner_end=%.2fs reason=%s",
-            src_start, src_end, ext_start, c_end, b_end, reason,
+            "Fight clip candidate: source=%.2fs-%.2fs combat=%.2fs-%.2fs banner_end=%.2fs reason=%s cat=%s prio=%s",
+            src_start, src_end, ext_start, c_end, b_end, reason, hl["category"], hl["priority"],
         )
         clips.append({
             "id": str(uuid.uuid4())[:8],
@@ -476,6 +582,8 @@ def extract_wanwan_fights_from_samples(
             "combat_end": round(c_end, 2),
             "banner_end": round(b_end, 2),
             "detection_reason": reason,
+            "highlight_category": hl["category"],
+            "highlight_priority": hl["priority"],
             "enabled": True,
             "comment": "",
             "entry_signature": _find_nearest_sample(ordered, src_start),
@@ -672,8 +780,15 @@ def analyze_video_full(
                         "combat_intensity": cv_m["combat_intensity"],
                         "fight_confidence": conf_res["confidence"],
                         "enemy_hero_count": hp_tr["tracked_enemy_count"],
+                        "ally_hero_count": int(cv_m.get("ally_hero_count", 0)),
                         "enemy_hp_pixels": int(cv_m["total_enemy_hp_pixels"]),
                         "enemy_hp_dropped": hp_tr["enemy_hp_reduced"],
+                        "enemy_tower_detected": bool(cv_m.get("enemy_tower_detected", False)),
+                        "allied_tower_detected": bool(cv_m.get("allied_tower_detected", False)),
+                        "enemy_base_detected": bool(cv_m.get("enemy_base_detected", False)),
+                        "allied_base_detected": bool(cv_m.get("allied_base_detected", False)),
+                        "objective_boss_detected": bool(cv_m.get("objective_boss_detected", False)),
+                        "wanwan_attack_active": bool(cv_m.get("wanwan_attack_active", False)),
                         "player_hp_pixels": int(cv_m["player_hp_pixels"]),
                         "player_hp_reduced": cv_m["player_hp_reduced"],
                         "death_replay_text": bool(death_ov["death_replay_text"]),

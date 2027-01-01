@@ -205,6 +205,174 @@ def _measure_player_hp_pixels(frame_bgr: np.ndarray) -> int:
     return hp_px
 
 
+def detect_ally_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
+    """
+    Lightweight playfield detector for allied hero blue/cyan HP bars
+    (distinct from Wanwan's own green HP bar and enemy red HP bars).
+    Used to identify team fights (multiple allied + enemy heroes in combat).
+    """
+    h, w = frame_bgr.shape[:2]
+    y0, y1 = int(h * 0.10), int(h * 0.86)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    roi = frame_bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return {"ally_hero_count": 0, "ally_bars": []}
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    # MLBB allied hero HP bars are saturated blue/cyan (H in 92..124)
+    blue_mask = ((hue >= 92) & (hue <= 124) & (sat >= 100) & (val >= 100)).astype(np.uint8) * 255
+
+    # Mask out top-left minimap and bottom-right skill HUD
+    rh, rw = roi.shape[:2]
+    mm_x = max(0, int(w * 0.21) - x0)
+    mm_y = max(0, int(h * 0.32) - y0)
+    if mm_x > 0 and mm_y > 0:
+        blue_mask[:mm_y, :mm_x] = 0
+    sk_x = max(0, int(w * 0.65) - x0)
+    sk_y = max(0, int(h * 0.68) - y0)
+    if sk_x < rw and sk_y < rh:
+        blue_mask[sk_y:, sk_x:] = 0
+
+    close_w = max(5, int(round(w * 0.004)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, 2))
+    closed = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, kernel)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    min_bw = max(36, int(w * 0.030))
+    max_bw = int(w * 0.125)
+    min_bh = max(8, int(h * 0.009))
+    max_bh = max(24, int(h * 0.026))
+
+    ally_bars: List[Tuple[int, int, int, int]] = []
+    for lbl in range(1, num_labels):
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if bw < min_bw or bw > max_bw or bh < min_bh or bh > max_bh:
+            continue
+        if (area / max(1.0, float(bw * bh))) < 0.45:
+            continue
+        aspect = bw / max(1.0, float(bh))
+        if aspect < 3.2 or aspect > 18.0:
+            continue
+        # Exclude hero mana bars: thin blue bars sitting directly beneath a green (self) or red (enemy) HP bar
+        above_y0 = max(0, by - max(10, bh * 2))
+        above_y1 = max(above_y0 + 1, by - 1)
+        above_h = hue[above_y0:above_y1, bx : bx + bw]
+        above_s = sat[above_y0:above_y1, bx : bx + bw]
+        above_v = val[above_y0:above_y1, bx : bx + bw]
+        if above_h.size > 0:
+            green_above = float(np.mean((above_h >= 38) & (above_h <= 85) & (above_s >= 90) & (above_v >= 100)))
+            red_above = float(np.mean(((above_h <= 8) | (above_h >= 170)) & (above_s >= 110) & (above_v >= 95)))
+            if green_above >= 0.12 or red_above >= 0.12:
+                continue
+        pad_y0 = max(0, by - 4)
+        pad_y1 = min(rh, by + bh + 4)
+        pad_x0 = max(0, bx - max(10, int(w * 0.012)))
+        pad_x1 = min(rw, bx + bw + 4)
+        dark_ratio = float(np.mean(val[pad_y0:pad_y1, pad_x0:pad_x1] < 75))
+        if dark_ratio < 0.12:
+            continue
+        ally_bars.append((x0 + bx, y0 + by, bw, bh))
+
+    return {"ally_hero_count": len(ally_bars), "ally_bars": ally_bars}
+
+
+def detect_structure_and_objective_context(frame_bgr: np.ndarray) -> Dict[str, Any]:
+    """
+    Lightweight structural detector for MLBB towers, bases/crystals, and Lord/Turtle boss HUD:
+    - Enemy tower/base: wide red structure HP bar (wider than standard hero bar, > 12.5% frame width)
+    - Allied tower/base: wide blue/cyan structure HP bar (> 12.5% frame width)
+    - Lord/Turtle boss: wide top-center boss HP bar (y: 0.05..0.18, x: 0.28..0.72)
+    """
+    h, w = frame_bgr.shape[:2]
+    y0, y1 = int(h * 0.05), int(h * 0.86)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    roi = frame_bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return {
+            "enemy_tower_detected": False,
+            "allied_tower_detected": False,
+            "enemy_base_detected": False,
+            "allied_base_detected": False,
+            "objective_boss_detected": False,
+        }
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    # Wide structure bar thresholds (wider than hero bars which cap at 0.125*w)
+    min_struct_w = int(w * 0.128)
+    max_struct_w = int(w * 0.42)
+    base_struct_w = int(w * 0.20)
+    min_bh = max(6, int(h * 0.007))
+    max_bh = max(32, int(h * 0.036))
+
+    enemy_tower = False
+    enemy_base = False
+    allied_tower = False
+    allied_base = False
+    objective_boss = False
+
+    close_w = max(7, int(round(w * 0.006)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, 2))
+
+    # 1. Wide red bars -> enemy tower / enemy base / top-center boss bar
+    red_mask = (((hue <= 8) | (hue >= 170)) & (sat >= 115) & (val >= 100)).astype(np.uint8) * 255
+    red_closed = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
+    n_r, _, st_r, _ = cv2.connectedComponentsWithStats(red_closed, connectivity=8)
+    for lbl in range(1, n_r):
+        bx = int(st_r[lbl, cv2.CC_STAT_LEFT])
+        by = int(st_r[lbl, cv2.CC_STAT_TOP])
+        bw = int(st_r[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(st_r[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(st_r[lbl, cv2.CC_STAT_AREA])
+        if bw < min_struct_w or bw > max_struct_w or bh < min_bh or bh > max_bh:
+            continue
+        if (area / max(1.0, float(bw * bh))) < 0.45:
+            continue
+        abs_y = y0 + by
+        abs_cx = x0 + bx + bw / 2.0
+        # Top-center boss HUD (Lord / Turtle)
+        if abs_y < int(h * 0.18) and (w * 0.30) <= abs_cx <= (w * 0.70):
+            objective_boss = True
+        elif bw >= base_struct_w:
+            enemy_base = True
+        else:
+            enemy_tower = True
+
+    # 2. Wide blue/cyan bars -> allied tower / allied base crystal
+    blue_mask = ((hue >= 92) & (hue <= 124) & (sat >= 100) & (val >= 100)).astype(np.uint8) * 255
+    blue_closed = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, kernel)
+    n_b, _, st_b, _ = cv2.connectedComponentsWithStats(blue_closed, connectivity=8)
+    for lbl in range(1, n_b):
+        bx = int(st_b[lbl, cv2.CC_STAT_LEFT])
+        by = int(st_b[lbl, cv2.CC_STAT_TOP])
+        bw = int(st_b[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(st_b[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(st_b[lbl, cv2.CC_STAT_AREA])
+        if bw < min_struct_w or bw > max_struct_w or bh < min_bh or bh > max_bh:
+            continue
+        if (area / max(1.0, float(bw * bh))) < 0.45:
+            continue
+        if bw >= base_struct_w:
+            allied_base = True
+        else:
+            allied_tower = True
+
+    return {
+        "enemy_tower_detected": enemy_tower,
+        "allied_tower_detected": allied_tower,
+        "enemy_base_detected": enemy_base,
+        "allied_base_detected": allied_base,
+        "objective_boss_detected": objective_boss,
+    }
+
+
 def compute_frame_metrics(
     prev_state: Dict[str, Any] | None,
     curr_bgr: np.ndarray,
@@ -213,11 +381,14 @@ def compute_frame_metrics(
     Wanwan POV visual combat analyzer:
     - Primary signal: full-resolution playfield crop enemy hero red HP bar detection
       (NO full-frame resize to 320x180).
+    - Secondary context: allied hero HP bars (team fights), tower/base & boss objective bars.
     - Player participation signals: basic attack/jump motion, skill FX bursts,
       bottom-right skill button cooldown changes, damage flash indicators, and player HP pixels.
     - Continuity signature: jump_dx, jump_dy, wanwan_cx, wanwan_cy, env_hist.
     """
     hp_info = detect_enemy_hero_hp_bars(curr_bgr)
+    ally_info = detect_ally_hero_hp_bars(curr_bgr)
+    struct_info = detect_structure_and_objective_context(curr_bgr)
     player_hp_px = _measure_player_hp_pixels(curr_bgr)
 
     h, w = curr_bgr.shape[:2]
@@ -295,9 +466,15 @@ def compute_frame_metrics(
         "skill_cooldown_changed": skill_cooldown_changed,
         "damage_indicator_active": damage_indicator_active,
         "enemy_hero_count": hp_info["enemy_hero_count"],
+        "ally_hero_count": ally_info["ally_hero_count"],
         "total_enemy_hp_pixels": hp_info["total_enemy_hp_pixels"],
         "enemy_bars": hp_info["bars"],
         "uncertain_bars": hp_info["uncertain_bars"],
+        "enemy_tower_detected": struct_info["enemy_tower_detected"],
+        "allied_tower_detected": struct_info["allied_tower_detected"],
+        "enemy_base_detected": struct_info["enemy_base_detected"],
+        "allied_base_detected": struct_info["allied_base_detected"],
+        "objective_boss_detected": struct_info["objective_boss_detected"],
         "wanwan_attack_active": wanwan_attack_active,
         "motion_score": round(motion_score, 4),
         "flash_score": round(flash_score, 4),

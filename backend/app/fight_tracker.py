@@ -311,6 +311,150 @@ def compute_fight_confidence(
     }
 
 
+HIGHLIGHT_PRIORITIES = {
+    "kill_streak": "highest",
+    "team_fight": "highest",
+    "enemy_base_siege_team_fight": "highest",
+    "enemy_hero_fight": "highest",
+    "objective_lord_turtle": "high",
+    "enemy_tower_push": "medium",
+    "buff_objective": "low",
+    "allied_tower": "exclude",
+    "allied_base": "exclude",
+    "minion_jungle_roaming": "exclude",
+}
+
+
+def classify_highlight_event(
+    *,
+    is_hero_fight: bool = False,
+    kda_kill: bool = False,
+    kda_assist: bool = False,
+    verified_kill_banner: bool = False,
+    enemy_hero_count: int = 0,
+    ally_hero_count: int = 0,
+    player_participating: bool = False,
+    enemy_tower_detected: bool = False,
+    allied_tower_detected: bool = False,
+    enemy_base_detected: bool = False,
+    allied_base_detected: bool = False,
+    objective_boss_detected: bool = False,
+    verified_objective_banner: bool = False,
+    buff_objective_detected: bool = False,
+) -> Dict[str, Any]:
+    """
+    Classify a gameplay frame/window into a structured highlight category and priority:
+    - Highest: kill_streak, enemy_base_siege_team_fight, team_fight, enemy_hero_fight
+    - High: objective_lord_turtle
+    - Medium: enemy_tower_push (ONLY when attacking enemy tower WITHOUT enemy hero combat)
+    - Low: buff_objective (Red/Blue buff)
+    - Exclude: allied_tower, allied_base, minion_jungle_roaming (or nearby heroes with no combat)
+    """
+    # 1. Kill events & streaks (Highest Priority)
+    if kda_kill or kda_assist or verified_kill_banner:
+        if enemy_base_detected and enemy_hero_count >= 1:
+            return {
+                "category": "enemy_base_siege_team_fight",
+                "reference_label": "TEAM_FIGHT + BASE_SIEGE",
+                "priority": "highest",
+                "include": True,
+            }
+        if enemy_hero_count >= 2 or (enemy_hero_count >= 1 and ally_hero_count >= 1):
+            return {
+                "category": "team_fight",
+                "reference_label": "KILL_EVENT",
+                "priority": "highest",
+                "include": True,
+            }
+        return {
+            "category": "kill_streak",
+            "reference_label": "KILL_EVENT",
+            "priority": "highest",
+            "include": True,
+        }
+
+    # 2. Enemy hero combat (Highest Priority) — requires actual combat + player participation
+    if is_hero_fight and enemy_hero_count >= 1 and player_participating:
+        if enemy_base_detected:
+            return {
+                "category": "enemy_base_siege_team_fight",
+                "reference_label": "TEAM_FIGHT + BASE_SIEGE",
+                "priority": "highest",
+                "include": True,
+            }
+        if enemy_hero_count >= 2 or ally_hero_count >= 1:
+            return {
+                "category": "team_fight",
+                "reference_label": "TEAM_FIGHT",
+                "priority": "highest",
+                "include": True,
+            }
+        if enemy_tower_detected:
+            return {
+                "category": "enemy_hero_fight",
+                "reference_label": "HERO_FIGHT + TOWER_CONTEXT",
+                "priority": "highest",
+                "include": True,
+            }
+        return {
+            "category": "enemy_hero_fight",
+            "reference_label": "ENEMY_HERO_FIGHT",
+            "priority": "highest",
+            "include": True,
+        }
+
+    # 3. Lord / Turtle objective fights (High Priority) — requires player participation
+    if (objective_boss_detected or verified_objective_banner) and player_participating:
+        return {
+            "category": "objective_lord_turtle",
+            "reference_label": "OBJECTIVE_LORD_TURTLE",
+            "priority": "high",
+            "include": True,
+        }
+
+    # 4. Enemy tower attack WITHOUT enemy hero combat -> separate Medium Priority objective
+    if (enemy_tower_detected or enemy_base_detected) and player_participating and enemy_hero_count == 0:
+        return {
+            "category": "enemy_tower_push",
+            "reference_label": "ENEMY_TOWER_ATTACK",
+            "priority": "medium",
+            "include": True,
+        }
+
+    # 5. Allied tower / allied base without enemy hero combat -> Exclude
+    if allied_base_detected:
+        return {
+            "category": "allied_base",
+            "reference_label": "ALLIED_BASE_EXCLUDE",
+            "priority": "exclude",
+            "include": False,
+        }
+    if allied_tower_detected:
+        return {
+            "category": "allied_tower",
+            "reference_label": "ALLIED_TOWER_EXCLUDE",
+            "priority": "exclude",
+            "include": False,
+        }
+
+    # 6. Red / Blue buff -> Low Priority
+    if buff_objective_detected and player_participating:
+        return {
+            "category": "buff_objective",
+            "reference_label": "BUFF_OBJECTIVE_LOW",
+            "priority": "low",
+            "include": False,
+        }
+
+    # 7. Ordinary minion farming, jungle farming, roaming, or nearby heroes without combat -> Exclude
+    return {
+        "category": "minion_jungle_roaming",
+        "reference_label": "EXCLUDE_NON_COMBAT",
+        "priority": "exclude",
+        "include": False,
+    }
+
+
 class DeathRespawnTracker:
     """
     Reliable state machine for player Death and Respawn detection:
