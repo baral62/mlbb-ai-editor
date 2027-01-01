@@ -126,30 +126,58 @@ def test_4_enrich_diagnostic_windows_preserves_original_cache(tmp_path: Path):
 def test_5_resolve_latest_video_and_cache_from_sqlite(tmp_path: Path):
     db_path = tmp_path / "test.db"
     conn = sqlite3.connect(str(db_path))
+    # Exact schema from backend/app/db.py (videos.stored_path, videos.file_ext, REAL timestamps)
     conn.execute(
-        "CREATE TABLE videos (id TEXT PRIMARY KEY, original_filename TEXT, file_path TEXT, status TEXT, created_at TEXT)"
+        """
+        CREATE TABLE videos (
+            id TEXT PRIMARY KEY,
+            original_filename TEXT NOT NULL,
+            stored_path TEXT NOT NULL,
+            file_ext TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'uploaded',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            settings_json TEXT NOT NULL DEFAULT '{}',
+            analysis_summary_json TEXT NOT NULL DEFAULT '{}'
+        )
+        """
     )
     conn.execute(
-        "CREATE TABLE timelines (video_id TEXT PRIMARY KEY, clips_json TEXT, updated_at TEXT)"
+        """
+        CREATE TABLE timelines (
+            video_id TEXT PRIMARY KEY,
+            clips_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    old_mp4 = tmp_path / "51c799fb74.mp4"
+    old_mp4.write_bytes(b"old")
+    latest_mp4 = tmp_path / "latest18id.mp4"
+    latest_mp4.write_bytes(b"latest")
+
+    conn.execute(
+        "INSERT INTO videos (id, original_filename, stored_path, file_ext, created_at, status) VALUES (?, ?, ?, ?, ?, ?)",
+        ("51c799fb74", "3303.mp4", str(old_mp4), ".mp4", 1700000000.0, "analyzed"),
     )
     conn.execute(
-        "INSERT INTO videos VALUES ('51c799fb74', '3303.mp4', '/tmp/old.mp4', 'analyzed', '2026-12-31T10:00:00Z')"
+        "INSERT INTO timelines (video_id, clips_json, updated_at) VALUES (?, ?, ?)",
+        ("51c799fb74", "[]", 1700000100.0),
     )
     conn.execute(
-        "INSERT INTO timelines VALUES ('51c799fb74', '[]', '2026-12-31T10:05:00Z')"
-    )
-    conn.execute(
-        "INSERT INTO videos VALUES ('latest18id', '3303.mp4', '/tmp/latest.mp4', 'analyzed', '2027-01-01T10:00:00Z')"
+        "INSERT INTO videos (id, original_filename, stored_path, file_ext, created_at, status) VALUES (?, ?, ?, ?, ?, ?)",
+        ("latest18id", "3303.mp4", str(latest_mp4), ".mp4", 1700001000.0, "analyzed"),
     )
     clips_18 = json.dumps([{"id": f"c{i}"} for i in range(18)])
     conn.execute(
-        "INSERT INTO timelines VALUES ('latest18id', ?, '2027-01-01T12:00:00Z')",
-        (clips_18,),
+        "INSERT INTO timelines (video_id, clips_json, updated_at) VALUES (?, ?, ?)",
+        ("latest18id", clips_18, 1700002000.0),
     )
     conn.commit()
     conn.close()
 
-    resolved = resolve_latest_video_and_cache(db_path=db_path, chunk_dir=tmp_path)
+    resolved = resolve_latest_video_and_cache(db_path=db_path, chunk_dir=tmp_path, upload_dir=tmp_path)
     assert resolved["video_id"] == "latest18id"
     assert resolved["clip_count"] == 18
+    assert resolved["file_path"] == latest_mp4
     assert resolved["cache_path"] == tmp_path / "latest18id_samples.json"

@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 
-from .config import CHUNK_DIR, DB_PATH
+from .config import CHUNK_DIR, DB_PATH, UPLOAD_DIR
 from .cv_analyzer import compute_frame_metrics, detect_player_alive_signals
 from .fight_tracker import DeathRespawnTracker, EnemyHPBarTracker
 from .ocr_engine import scan_death_overlay
@@ -41,11 +41,12 @@ DEFAULT_DIAGNOSTIC_TARGETS: List[Tuple[str, float]] = [
 def resolve_latest_video_and_cache(
     db_path: Path = DB_PATH,
     chunk_dir: Path = CHUNK_DIR,
+    upload_dir: Path = UPLOAD_DIR,
     video_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Resolve a video_id (or the latest analyzed video from SQLite) to its upload path,
-    timeline clip count, and sample cache path. Never assumes a hardcoded video ID.
+    timeline clip count, and sample cache path using the actual videos/timelines schema.
     """
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found: {db_path}")
@@ -56,7 +57,7 @@ def resolve_latest_video_and_cache(
         if video_id:
             row = conn.execute(
                 """
-                SELECT v.id, v.original_filename, v.file_path, v.status, v.created_at,
+                SELECT v.id, v.original_filename, v.stored_path, v.file_ext, v.status, v.created_at,
                        t.clips_json, t.updated_at AS timeline_updated_at
                 FROM videos v
                 LEFT JOIN timelines t ON t.video_id = v.id
@@ -67,7 +68,7 @@ def resolve_latest_video_and_cache(
         else:
             row = conn.execute(
                 """
-                SELECT v.id, v.original_filename, v.file_path, v.status, v.created_at,
+                SELECT v.id, v.original_filename, v.stored_path, v.file_ext, v.status, v.created_at,
                        t.clips_json, t.updated_at AS timeline_updated_at
                 FROM videos v
                 LEFT JOIN timelines t ON t.video_id = v.id
@@ -84,11 +85,19 @@ def resolve_latest_video_and_cache(
 
     vid = str(row["id"])
     clips = json.loads(row["clips_json"]) if row["clips_json"] else []
+    stored = Path(row["stored_path"]) if row["stored_path"] else None
+    file_ext = str(row["file_ext"] or ".mp4")
+    if stored is None or not stored.exists():
+        fallback = upload_dir / f"{vid}{file_ext}"
+        file_path = fallback if fallback.exists() else stored
+    else:
+        file_path = stored
+
     cache_path = chunk_dir / f"{vid}_samples.json"
     return {
         "video_id": vid,
         "original_filename": row["original_filename"],
-        "file_path": Path(row["file_path"]) if row["file_path"] else None,
+        "file_path": file_path,
         "status": row["status"],
         "clip_count": len(clips),
         "cache_path": cache_path,
