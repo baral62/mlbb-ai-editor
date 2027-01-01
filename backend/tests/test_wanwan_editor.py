@@ -178,14 +178,21 @@ def test_selective_correction_preserves_unrelated_clips_and_complete_fights():
     assert find_main_overlaps(rest["clips"]) == []
 
 
-def test_pass2_per_window_progress_and_checkpoint_resume():
+def test_pass2_per_window_progress_and_checkpoint_resume(tmp_path: Path):
     import json
-    from app.analyzer import analyze_video_full, checkpoint_path_for_video
+    import subprocess
+    from app.analyzer import analyze_video_full, cache_path_for_video, checkpoint_path_for_video
 
-    real_clip = ROOT.parent / "data" / "uploads" / "550a1d51fb.mp4"
-    if not real_clip.exists():
-        real_clip = ROOT.parent / "data" / "samples" / "sample_franco_gameplay.mp4"
-    assert real_clip.exists()
+    synth_clip = tmp_path / "synth_16s.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=320x180:r=10:d=16.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            str(synth_clip),
+        ],
+        check=True,
+    )
 
     vid = "test_ckpt_resume"
     ckpt = checkpoint_path_for_video(vid)
@@ -195,12 +202,16 @@ def test_pass2_per_window_progress_and_checkpoint_resume():
         for t in range(0, 16)
     ]
     ckpt.write_text(
-        json.dumps({"file_size_bytes": real_clip.stat().st_size, "samples": samples}),
+        json.dumps({"file_size_bytes": synth_clip.stat().st_size, "samples": samples}),
         encoding="utf-8",
     )
 
-    stages = []
-    res = analyze_video_full(vid, real_clip, {}, progress_cb=lambda pct, st, msg: stages.append((pct, st, msg)))
-    assert res["summary"]["resumed_from_checkpoint"] is True
-    assert any("Pass 2 window" in st for _, st, _ in stages), f"Missing per-window Pass 2 updates: {stages}"
-    assert not ckpt.exists()  # cleaned up after completion
+    try:
+        stages = []
+        res = analyze_video_full(vid, synth_clip, {}, progress_cb=lambda pct, st, msg: stages.append((pct, st, msg)))
+        assert res["summary"]["resumed_from_checkpoint"] is True
+        assert any("Pass 2 window" in st for _, st, _ in stages), f"Missing per-window Pass 2 updates: {stages}"
+        assert not ckpt.exists()  # cleaned up after completion
+    finally:
+        ckpt.unlink(missing_ok=True)
+        cache_path_for_video(vid).unlink(missing_ok=True)
