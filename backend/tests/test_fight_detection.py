@@ -135,7 +135,8 @@ def test_partial_low_hp_and_screen_edge_enemy_hero_detected_while_negatives_excl
     frame = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
 
     # 1. Partial low-HP enemy hero bar near left-middle screen edge (x=220, y=500):
-    #    dark empty hero bar frame 130x18 with left level badge + 50x12 red sliver remaining -> MUST be detected
+    #    dark empty hero bar frame 130x18 with left level badge + player name + 50x12 red sliver -> MUST be detected
+    cv2.putText(frame, "Hero", (222, 492), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 1)
     cv2.rectangle(frame, (192, 496), (345, 520), (20, 20, 20), -1)
     cv2.putText(frame, "9", (198, 514), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (245, 245, 245), 2)
     cv2.rectangle(frame, (220, 502), (270, 514), (35, 35, 230), -1)
@@ -286,4 +287,42 @@ def test_p1_sustained_2s_combat_rejects_1frame_spike_preserves_kda_and_banner():
     assert clips[0]["source_start"] == 45.0 and clips[0]["source_end"] == 57.0  # sustained 2s combat
     assert clips[1]["source_start"] == 85.0 and clips[1]["source_end"] == 95.0  # short KDA kill
     assert clips[2]["source_start"] == 115.0 and clips[2]["source_end"] == 125.0  # short verified banner
+
+
+def test_p0_structural_hero_vs_jungle_minion_and_occluded_badge():
+    # 1. Genuine enemy hero bar: centered badge + player name above bar -> CONFIRMED
+    f_hero = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
+    cv2.putText(f_hero, "Kazutora", (615, 336), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (245, 245, 245), 1)
+    cv2.rectangle(f_hero, (582, 341), (730, 365), (20, 20, 20), -1)
+    cv2.putText(f_hero, "11", (586, 359), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (245, 245, 245), 2)
+    cv2.rectangle(f_hero, (612, 347), (725, 361), (35, 35, 230), -1)
+    r_hero = detect_enemy_hero_hp_bars(f_hero)
+    assert r_hero["enemy_hero_count"] == 1, r_hero
+
+    # 2. Jungle monster bar with dark surroundings + white damage FX to its left (NO name above, NO ticks) -> REJECTED
+    f_jungle = np.full((1080, 1920, 3), (35, 45, 35), dtype=np.uint8)
+    cv2.rectangle(f_jungle, (870, 400), (1010, 424), (20, 20, 20), -1)
+    cv2.putText(f_jungle, "320", (872, 418), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 2)  # white dmg FX
+    cv2.rectangle(f_jungle, (900, 405), (1005, 418), (35, 35, 230), -1)
+    r_jungle = detect_enemy_hero_hp_bars(f_jungle)
+    assert r_jungle["enemy_hero_count"] == 0, r_jungle
+    assert r_jungle["uncertain_bar_count"] == 1, r_jungle
+
+    # 3. Siege minion bar with white damage FX to its left (NO name above, NO ticks) -> REJECTED
+    f_minion = np.full((1080, 1920, 3), (55, 65, 55), dtype=np.uint8)
+    cv2.rectangle(f_minion, (780, 500), (885, 520), (25, 25, 25), -1)
+    cv2.putText(f_minion, "95", (784, 516), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (245, 245, 245), 2)  # white dmg FX
+    cv2.rectangle(f_minion, (810, 504), (880, 515), (35, 35, 230), -1)
+    r_minion = detect_enemy_hero_hp_bars(f_minion)
+    assert r_minion["enemy_hero_count"] == 0, r_minion
+
+    # 4. Partially occluded hero badge (name present above bar, but left badge occluded by solid dark/color) -> UNCERTAIN
+    f_occ = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
+    cv2.putText(f_occ, "EnemyHero", (615, 336), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (245, 245, 245), 1)
+    cv2.rectangle(f_occ, (582, 341), (730, 365), (20, 20, 20), -1)  # badge area occluded (no white digit)
+    cv2.rectangle(f_occ, (612, 347), (725, 361), (35, 35, 230), -1)
+    r_occ = detect_enemy_hero_hp_bars(f_occ)
+    assert r_occ["enemy_hero_count"] == 0, r_occ
+    assert r_occ["uncertain_bar_count"] == 1, r_occ
+
 

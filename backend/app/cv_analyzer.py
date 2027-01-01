@@ -101,27 +101,55 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
         abs_x = x0 + bx
         abs_y = y0 + by
 
-        # Lightweight left-side hero level-badge check:
-        # Genuine MLBB enemy hero HP bars have a dark circular level badge with white level digits
-        # immediately to the left; turrets, jungle monsters, and minions do not.
-        # If badge evidence is missing or ambiguous, mark as uncertain rather than confirming as hero.
+        # Structural enemy-hero validation (replaces unstructured dark/white pixel ratios):
+        # 1) Centered bright level digit inside a dark badge core/ring to the left of the bar
         cy = abs_y + bh // 2
         bx0 = max(0, abs_x - badge_w)
         bx1 = max(bx0 + 1, abs_x + 2)
         by0 = max(0, cy - badge_h // 2)
         by1 = min(h, cy + badge_h // 2)
         badge_patch = frame_bgr[by0:by1, bx0:bx1]
-        has_level_badge = False
+        has_centered_badge = False
         if badge_patch.size > 0:
             b_hsv = cv2.cvtColor(badge_patch, cv2.COLOR_BGR2HSV)
             b_val = b_hsv[:, :, 2]
             b_sat = b_hsv[:, :, 1]
+            ph, pw = b_val.shape[:2]
+            inner_v = b_val[int(ph * 0.20) : max(int(ph * 0.20) + 1, int(ph * 0.80)),
+                            int(pw * 0.20) : max(int(pw * 0.20) + 1, int(pw * 0.80))]
+            inner_s = b_sat[int(ph * 0.20) : max(int(ph * 0.20) + 1, int(ph * 0.80)),
+                            int(pw * 0.20) : max(int(pw * 0.20) + 1, int(pw * 0.80))]
             b_dark = float(np.mean(b_val < 75))
-            b_white = float(np.mean((b_val >= 150) & (b_sat <= 110)))
+            inner_white = float(np.mean((inner_v >= 150) & (inner_s <= 110)))
             b_std = float(np.std(b_val))
-            has_level_badge = (b_dark >= 0.15) and (b_white >= 0.04) and (b_std >= 35.0)
+            has_centered_badge = (b_dark >= 0.18) and (inner_white >= 0.04) and (b_std >= 35.0)
 
-        if has_level_badge:
+        # 2) Player-name text directly above the HP bar
+        ny0 = max(0, abs_y - max(14, int(h * 0.026)))
+        ny1 = max(ny0 + 1, abs_y - max(2, int(h * 0.002)))
+        name_patch = frame_bgr[ny0:ny1, abs_x : min(w, abs_x + bw)]
+        has_player_name = False
+        if name_patch.size > 0:
+            n_hsv = cv2.cvtColor(name_patch, cv2.COLOR_BGR2HSV)
+            n_val = n_hsv[:, :, 2]
+            n_sat = n_hsv[:, :, 1]
+            name_white = float(np.mean((n_val >= 145) & (n_sat <= 95)))
+            name_std = float(np.std(n_val))
+            has_player_name = (0.03 <= name_white <= 0.72) and (name_std >= 28.0)
+
+        # 3) Internal vertical 1000-HP tick segmentation inside the top half of the red bar
+        bar_patch = frame_bgr[abs_y : min(h, abs_y + bh), abs_x : min(w, abs_x + bw)]
+        has_hp_ticks = False
+        if bar_patch.size > 0 and bw >= 20:
+            bar_v = cv2.cvtColor(bar_patch, cv2.COLOR_BGR2HSV)[:, :, 2]
+            col_min = np.min(bar_v[: max(2, bh // 2), :], axis=0)
+            is_dark_col = col_min < 95
+            tick_transitions = int(np.sum(is_dark_col[1:] & (~is_dark_col[:-1])))
+            has_hp_ticks = tick_transitions >= 2
+
+        # Require reliable centered badge PLUS either player-name evidence or HP-tick segmentation.
+        # Bars without sufficient structural evidence go to uncertain_bars (never enemy_hero_count).
+        if has_centered_badge and (has_player_name or has_hp_ticks):
             bars.append((abs_x, abs_y, bw, bh, red_px))
         else:
             uncertain_bars.append((abs_x, abs_y, bw, bh, red_px))
