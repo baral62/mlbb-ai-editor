@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+"""
+Tests for standalone targeted diagnostic cache enrichment (diagnostic_enricher.py):
+- Real MLBB death screenshot & real alive gameplay screenshot fixtures
+- Honest target_type reporting ("enemy_hero" vs "unknown", never invented)
+- Original cache preservation + separate versioned diagnostic file output
+- SQLite latest-analysis video_id and cache path resolution
+"""
+
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.diagnostic_enricher import (  # noqa: E402
+    DIAGNOSTIC_SCHEMA_VERSION,
+    enrich_diagnostic_windows,
+    enrich_frame_signals,
+    resolve_latest_video_and_cache,
+)
+
+REAL_DEATH_SHOT = Path(
+    "/home/antigravity/upload/af3ce630-cd5d-40bf-b49c-4f3224f59932/"
+    "Screenshot_2027-01-01-17-11-17-876_com.google.android.apps.nbu.files.jpg"
+)
+REAL_ALIVE_SHOT = Path(
+    "/home/antigravity/upload/3b5855a9-92c9-450d-9822-145e10099297/"
+    "Screenshot_2026-12-31-11-19-07-212_com.google.android.apps.nbu.files.jpg"
+)
+
+
+@pytest.mark.skipif(not REAL_DEATH_SHOT.exists(), reason="Real MLBB death screenshot not present")
+def test_1_enrich_real_death_screenshot():
+    img = cv2.imread(str(REAL_DEATH_SHOT))
+    assert img is not None
+    sig, _ = enrich_frame_signals(img, t=546.0, fast_mode=True)
+    assert sig["schema_version"] == DIAGNOSTIC_SCHEMA_VERSION
+    assert sig["death_overlay_confirmed"] is True
+    assert sig["respawn_countdown"] == 26
+    assert sig["player_dead"] is True
+    assert sig["player_alive"] is False
+    assert sig["player_own_hp_bar_visible"] is False
+    assert sig["recall_regen_active"] is False
+
+
+@pytest.mark.skipif(not REAL_ALIVE_SHOT.exists(), reason="Real MLBB alive screenshot not present")
+def test_2_enrich_real_alive_gameplay_screenshot():
+    img = cv2.imread(str(REAL_ALIVE_SHOT))
+    assert img is not None
+    sig, _ = enrich_frame_signals(img, t=159.0, fast_mode=True)
+    assert sig["death_overlay_confirmed"] is False
+    assert sig["player_dead"] is False
+    assert sig["player_alive"] is True
+    assert sig["enemy_hero_count"] >= 1
+    assert sig["target_type"] == "enemy_hero"
+
+
+def test_3_target_type_is_unknown_when_no_enemy_hero_detected():
+    # Plain green playfield with no enemy hero HP bar -> must report "unknown", never invent minion/jungle/turret
+    frame = np.full((720, 1280, 3), (60, 95, 55), dtype=np.uint8)
+    sig, _ = enrich_frame_signals(frame, t=10.0, fast_mode=True)
+    assert sig["enemy_hero_count"] == 0
+    assert sig["target_type"] == "unknown"
+
+
+def test_4_enrich_diagnostic_windows_preserves_original_cache(tmp_path: Path):
+    # Create a short 12s synthetic video
+    vid_path = tmp_path / "sample.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=green:s=640x360:r=10:d=12.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            str(vid_path),
+        ],
+        check=True,
+    )
+
+    # Create a legacy cached sample file
+    orig_cache = tmp_path / "vid123_samples.json"
+    legacy_payload = [
+        {"t": float(t), "combat_intensity": 0.2, "banner_active": False, "events": [], "kda": None}
+        for t in range(12)
+    ]
+    orig_text = json.dumps(legacy_payload)
+    orig_cache.write_text(orig_text, encoding="utf-8")
+
+    res = enrich_diagnostic_windows(
+        video_id="vid123",
+        video_path=vid_path,
+        source_cache_path=orig_cache,
+        targets=[("00:05", 5.0)],
+        half_window_sec=2.0,
+        out_dir=tmp_path,
+        fast_mode=True,
+    )
+
+    # 1. Original cache MUST be preserved byte-for-byte untouched
+    assert orig_cache.read_text(encoding="utf-8") == orig_text
+
+    # 2. Separate versioned diagnostic file MUST exist with schema_version=2
+    out_path = Path(res["output_path"])
+    assert out_path.name == "vid123_diagnostic_v2.json"
+    assert out_path.exists()
+    data = json.loads(out_path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 2
+    assert len(data["windows"]) == 1
+    assert data["windows"][0]["frames_decoded"] >= 3
+    assert data["total_elapsed_sec"] >= 0.0
+    # Enriched samples inside 3..7s have target_type == "unknown" and player_alive == True
+    enriched_5 = next(s for s in data["enriched_samples"] if int(round(s["t"])) == 5)
+    assert enriched_5["target_type"] == "unknown"
+    assert enriched_5["player_alive"] is True
+
+
+def test_5_resolve_latest_video_and_cache_from_sqlite(tmp_path: Path):
+    db_path = tmp_path / "test.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE videos (id TEXT PRIMARY KEY, original_filename TEXT, file_path TEXT, status TEXT, created_at TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE timelines (video_id TEXT PRIMARY KEY, clips_json TEXT, updated_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO videos VALUES ('51c799fb74', '3303.mp4', '/tmp/old.mp4', 'analyzed', '2026-12-31T10:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO timelines VALUES ('51c799fb74', '[]', '2026-12-31T10:05:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO videos VALUES ('latest18id', '3303.mp4', '/tmp/latest.mp4', 'analyzed', '2027-01-01T10:00:00Z')"
+    )
+    clips_18 = json.dumps([{"id": f"c{i}"} for i in range(18)])
+    conn.execute(
+        "INSERT INTO timelines VALUES ('latest18id', ?, '2027-01-01T12:00:00Z')",
+        (clips_18,),
+    )
+    conn.commit()
+    conn.close()
+
+    resolved = resolve_latest_video_and_cache(db_path=db_path, chunk_dir=tmp_path)
+    assert resolved["video_id"] == "latest18id"
+    assert resolved["clip_count"] == 18
+    assert resolved["cache_path"] == tmp_path / "latest18id_samples.json"
