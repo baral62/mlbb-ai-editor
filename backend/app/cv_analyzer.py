@@ -60,6 +60,10 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
     max_bh = max(24, int(h * 0.026))
 
     bars: List[Tuple[int, int, int, int, int]] = []
+    uncertain_bars: List[Tuple[int, int, int, int, int]] = []
+
+    badge_w = max(16, int(w * 0.016))
+    badge_h = max(16, int(h * 0.030))
 
     for lbl in range(1, num_labels):
         bx = int(stats[lbl, cv2.CC_STAT_LEFT])
@@ -94,12 +98,40 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
             continue
 
         red_px = int(np.count_nonzero(red_mask[by : by + bh, bx : bx + bw]))
-        bars.append((x0 + bx, y0 + by, bw, bh, red_px))
+        abs_x = x0 + bx
+        abs_y = y0 + by
+
+        # Lightweight left-side hero level-badge check:
+        # Genuine MLBB enemy hero HP bars have a dark circular level badge with white level digits
+        # immediately to the left; turrets, jungle monsters, and minions do not.
+        # If badge evidence is missing or ambiguous, mark as uncertain rather than confirming as hero.
+        cy = abs_y + bh // 2
+        bx0 = max(0, abs_x - badge_w)
+        bx1 = max(bx0 + 1, abs_x + 2)
+        by0 = max(0, cy - badge_h // 2)
+        by1 = min(h, cy + badge_h // 2)
+        badge_patch = frame_bgr[by0:by1, bx0:bx1]
+        has_level_badge = False
+        if badge_patch.size > 0:
+            b_hsv = cv2.cvtColor(badge_patch, cv2.COLOR_BGR2HSV)
+            b_val = b_hsv[:, :, 2]
+            b_sat = b_hsv[:, :, 1]
+            b_dark = float(np.mean(b_val < 75))
+            b_white = float(np.mean((b_val >= 150) & (b_sat <= 110)))
+            b_std = float(np.std(b_val))
+            has_level_badge = (b_dark >= 0.15) and (b_white >= 0.04) and (b_std >= 35.0)
+
+        if has_level_badge:
+            bars.append((abs_x, abs_y, bw, bh, red_px))
+        else:
+            uncertain_bars.append((abs_x, abs_y, bw, bh, red_px))
 
     return {
         "enemy_hero_count": len(bars),
+        "uncertain_bar_count": len(uncertain_bars),
         "total_enemy_hp_pixels": sum(b[4] for b in bars),
         "bars": bars,
+        "uncertain_bars": uncertain_bars,
     }
 
 

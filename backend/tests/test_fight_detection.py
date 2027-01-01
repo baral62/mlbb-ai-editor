@@ -135,8 +135,9 @@ def test_partial_low_hp_and_screen_edge_enemy_hero_detected_while_negatives_excl
     frame = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
 
     # 1. Partial low-HP enemy hero bar near left-middle screen edge (x=220, y=500):
-    #    dark empty hero bar frame 130x18 with 50x12 red sliver remaining -> MUST be detected
-    cv2.rectangle(frame, (200, 496), (345, 520), (20, 20, 20), -1)
+    #    dark empty hero bar frame 130x18 with left level badge + 50x12 red sliver remaining -> MUST be detected
+    cv2.rectangle(frame, (192, 496), (345, 520), (20, 20, 20), -1)
+    cv2.putText(frame, "9", (198, 514), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (245, 245, 245), 2)
     cv2.rectangle(frame, (220, 502), (270, 514), (35, 35, 230), -1)
 
     # 2. Negative: Minion bar (38x5, no hero frame) -> excluded
@@ -239,3 +240,50 @@ def test_no_381s_megaclip_during_laning_and_no_full_video_fallback():
         for t in range(0, 360)
     ]
     assert extract_wanwan_fights_from_samples(no_fight_samples, duration=360.0) == []
+
+
+def test_p0_badge_validation_rejects_turret_jungle_minion_and_marks_occluded_uncertain():
+    frame = np.full((1080, 1920, 3), (60, 95, 55), dtype=np.uint8)
+
+    # 1. Turret HP bar: full-width red bar with strong dark border, NO left level badge -> NOT confirmed as hero (marked uncertain)
+    cv2.rectangle(frame, (500, 300), (650, 324), (20, 20, 20), -1)
+    cv2.rectangle(frame, (506, 305), (644, 319), (35, 35, 230), -1)
+
+    # 2. Jungle monster / buff HP bar: medium red bar with dark border, NO left level badge -> NOT confirmed as hero
+    cv2.rectangle(frame, (900, 400), (1010, 420), (20, 20, 20), -1)
+    cv2.rectangle(frame, (905, 404), (1005, 416), (35, 35, 230), -1)
+
+    # 3. Minion HP bar: narrow thin bar -> excluded
+    cv2.rectangle(frame, (1200, 500), (1240, 506), (30, 30, 220), -1)
+
+    res = detect_enemy_hero_hp_bars(frame)
+    assert res["enemy_hero_count"] == 0, res
+    assert res["uncertain_bar_count"] == 2, res  # turret + jungle marked uncertain, NOT enemy hero
+
+
+def test_p1_sustained_2s_combat_rejects_1frame_spike_preserves_kda_and_banner():
+    samples = [
+        {"t": float(t), "combat_intensity": 0.1, "fight_confidence": 0.05, "banner_active": False, "events": []}
+        for t in range(0, 140)
+    ]
+    # 1. Isolated 1-frame high-confidence spike at t=20s (no KDA/banner) -> MUST NOT create a clip
+    samples[20]["fight_confidence"] = 0.80
+
+    # 2. Sustained >=2.0s enemy-hero combat at t=50, 51, 52s (3 frames, 2.0s span) -> MUST create a clip
+    for t in (50, 51, 52):
+        samples[t]["fight_confidence"] = 0.78
+
+    # 3. Short 1-frame KDA-confirmed kill at t=90s -> MUST still create a clip
+    samples[90]["kda_kill_inc"] = True
+
+    # 4. Short 1-frame visually verified banner at t=120s -> MUST still create a clip
+    samples[120]["banner_active"] = True
+    samples[120]["events"] = [{"type": "personal_kill", "verified_visual": True, "uncertain": False}]
+
+    raw = extract_wanwan_fights_from_samples(samples, duration=140.0)
+    clips = consolidate_clips(raw, duration=140.0, merge_gap_sec=10.0)
+    assert len(clips) == 3, clips
+    assert clips[0]["source_start"] == 45.0 and clips[0]["source_end"] == 57.0  # sustained 2s combat
+    assert clips[1]["source_start"] == 85.0 and clips[1]["source_end"] == 95.0  # short KDA kill
+    assert clips[2]["source_start"] == 115.0 and clips[2]["source_end"] == 125.0  # short verified banner
+

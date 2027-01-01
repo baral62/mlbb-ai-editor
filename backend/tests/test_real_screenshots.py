@@ -154,8 +154,9 @@ def test_1080p_enemy_hero_hp_bar_excludes_minions_and_bosses():
     # 2. Turtle/Lord wide boss bar (320x18) -> MUST be excluded
     cv2.rectangle(frame, (700, 300), (1020, 318), (20, 20, 20), -1)
     cv2.rectangle(frame, (704, 303), (1016, 315), (30, 30, 225), -1)
-    # 3. Genuine enemy hero HP bar (130x14 with dark frame + level badge) -> MUST be detected
+    # 3. Genuine enemy hero HP bar (130x14 with dark frame + level badge with white digit) -> MUST be detected
     cv2.rectangle(frame, (870, 514), (1035, 540), (20, 20, 20), -1)
+    cv2.putText(frame, "12", (874, 533), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (245, 245, 245), 2)
     cv2.rectangle(frame, (900, 520), (1030, 534), (35, 35, 230), -1)
 
     res = detect_enemy_hero_hp_bars(frame)

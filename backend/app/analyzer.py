@@ -263,10 +263,13 @@ def extract_wanwan_fights_from_samples(
 
     # B) Active Wanwan enemy hero combat windows (strictly gated by fight_confidence when present)
     MAX_SINGLE_FIGHT_WINDOW_SEC = 75.0
+    MIN_SUSTAINED_COMBAT_SEC = 2.0
 
-    def _emit_or_split_window(w_start: float, w_end: float, w_peak: float) -> None:
+    def _emit_or_split_window(w_start: float, w_end: float, w_peak: float, w_frames: int) -> None:
         if (w_end - w_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
-            if (w_end - w_start) >= 1.5 or w_peak >= 0.65:
+            # Require at least 2 consecutive frames AND >= 2.0s of sustained combat for ordinary windows.
+            # Isolated 1-frame spikes cannot independently create clips (short KDA/banner highlights are handled in A/A2).
+            if w_frames >= 2 and (w_end - w_start) >= MIN_SUSTAINED_COMBAT_SEC:
                 raw_windows.append({
                     "combat_start": w_start,
                     "combat_end": w_end,
@@ -285,6 +288,7 @@ def extract_wanwan_fights_from_samples(
         b_start = 0.0
         b_end = 0.0
         b_peak = 0.0
+        b_frames = 0
         for x in sub_samples:
             xt = float(x["t"])
             has_strong_anchor = bool(
@@ -309,12 +313,14 @@ def extract_wanwan_fights_from_samples(
                     b_start = xt
                     b_end = xt
                     b_peak = xscore
+                    b_frames = 1
                 else:
                     b_end = xt
                     b_peak = max(b_peak, xscore)
+                    b_frames += 1
             else:
                 if in_burst:
-                    if (b_end - b_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
+                    if b_frames >= 2 and MIN_SUSTAINED_COMBAT_SEC <= (b_end - b_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
                         raw_windows.append({
                             "combat_start": b_start,
                             "combat_end": b_end,
@@ -322,7 +328,8 @@ def extract_wanwan_fights_from_samples(
                             "reason": f"split_enemy_hero_combat(conf={b_peak:.2f})",
                         })
                     in_burst = False
-        if in_burst and (b_end - b_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
+                    b_frames = 0
+        if in_burst and b_frames >= 2 and MIN_SUSTAINED_COMBAT_SEC <= (b_end - b_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
             raw_windows.append({
                 "combat_start": b_start,
                 "combat_end": b_end,
@@ -334,6 +341,7 @@ def extract_wanwan_fights_from_samples(
     f_start = 0.0
     f_end = 0.0
     peak_score = 0.0
+    f_frames = 0
     for s in ordered:
         if s.get("resampled"):
             continue
@@ -341,8 +349,9 @@ def extract_wanwan_fights_from_samples(
         # Ignore combat signals while player is dead / respawn countdown is visible
         if s.get("player_dead") or s.get("death_overlay_confirmed") or (s.get("respawn_countdown") is not None):
             if in_fight:
-                _emit_or_split_window(f_start, f_end, peak_score)
+                _emit_or_split_window(f_start, f_end, peak_score, f_frames)
                 in_fight = False
+                f_frames = 0
             continue
         if "fight_confidence" in s:
             score = float(s.get("fight_confidence", 0.0))
@@ -358,15 +367,18 @@ def extract_wanwan_fights_from_samples(
                 f_start = t
                 f_end = t
                 peak_score = score
+                f_frames = 1
             else:
                 f_end = t
                 peak_score = max(peak_score, score)
+                f_frames += 1
         else:
             if in_fight:
-                _emit_or_split_window(f_start, f_end, peak_score)
+                _emit_or_split_window(f_start, f_end, peak_score, f_frames)
                 in_fight = False
+                f_frames = 0
     if in_fight:
-        _emit_or_split_window(f_start, f_end, peak_score)
+        _emit_or_split_window(f_start, f_end, peak_score, f_frames)
 
     if not raw_windows:
         return []
