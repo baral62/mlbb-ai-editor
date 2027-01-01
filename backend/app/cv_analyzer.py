@@ -105,7 +105,7 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
         # 1) Centered bright level digit inside a dark badge core/ring to the left of the bar
         cy = abs_y + bh // 2
         bx0 = max(0, abs_x - badge_w)
-        bx1 = max(bx0 + 1, abs_x + 2)
+        bx1 = max(bx0 + 1, abs_x)
         by0 = max(0, cy - badge_h // 2)
         by1 = min(h, cy + badge_h // 2)
         badge_patch = frame_bgr[by0:by1, bx0:bx1]
@@ -124,18 +124,28 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
             b_std = float(np.std(b_val))
             has_centered_badge = (b_dark >= 0.18) and (inner_white >= 0.04) and (b_std >= 35.0)
 
-        # 2) Player-name text directly above the HP bar
+        # 2) Player-name text directly above the HP bar (inset 2px from badge_patch; requires horizontal span)
         ny0 = max(0, abs_y - max(14, int(h * 0.026)))
         ny1 = max(ny0 + 1, abs_y - max(2, int(h * 0.002)))
-        name_patch = frame_bgr[ny0:ny1, abs_x : min(w, abs_x + bw)]
+        nx0 = min(w - 1, abs_x + 2)
+        nx1 = min(w, abs_x + bw)
+        name_patch = frame_bgr[ny0:ny1, nx0:nx1] if nx1 > nx0 else frame_bgr[0:0, 0:0]
         has_player_name = False
         if name_patch.size > 0:
             n_hsv = cv2.cvtColor(name_patch, cv2.COLOR_BGR2HSV)
             n_val = n_hsv[:, :, 2]
             n_sat = n_hsv[:, :, 1]
-            name_white = float(np.mean((n_val >= 145) & (n_sat <= 95)))
+            white_mask = (n_val >= 145) & (n_sat <= 95)
+            name_white = float(np.mean(white_mask))
             name_std = float(np.std(n_val))
-            has_player_name = (0.03 <= name_white <= 0.72) and (name_std >= 28.0)
+            white_cols = np.flatnonzero(np.any(white_mask, axis=0))
+            horiz_span = int(white_cols[-1] - white_cols[0]) if len(white_cols) >= 2 else 0
+            has_player_name = (
+                (0.03 <= name_white <= 0.72)
+                and (name_std >= 28.0)
+                and (len(white_cols) >= 2)
+                and (horiz_span >= max(16, int(bw * 0.30)))
+            )
 
         # 3) Internal vertical 1000-HP tick segmentation inside the top half of the red bar
         # Require >= 2 dark tick valleys separated by realistic block spacing (>= max(6, bw // 10) px)

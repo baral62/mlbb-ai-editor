@@ -363,4 +363,20 @@ def test_470s_isolated_jungle_spike_rejected_and_adjacent_hero_occlusion_bridged
     assert r3["enemy_hp_reduced"] is True
 
 
+def test_470s_jungle_58x8_with_topleft_damage_spark_rejected():
+    # Reproduce 470s jungle monster bar (58x8) on 2000x923 with dark surroundings and
+    # a localized white damage spark near the top-left corner (touching badge + left edge of name_patch)
+    frame = np.full((923, 2000, 3), (30, 35, 30), dtype=np.uint8)
+    # Dark bar border + 58x8 solid red jungle monster bar at (893, 633)
+    cv2.rectangle(frame, (868, 628), (954, 645), (18, 18, 18), -1)
+    cv2.rectangle(frame, (893, 633), (951, 641), (35, 35, 230), -1)
+    # Localized white damage spark near top-left corner (narrow horizontal span < 30% of 58px)
+    cv2.rectangle(frame, (882, 624), (898, 631), (245, 245, 245), -1)
+
+    res = detect_enemy_hero_hp_bars(frame)
+    assert res["enemy_hero_count"] == 0, res
+    assert res["uncertain_bar_count"] == 1, res
+
+
+
 
