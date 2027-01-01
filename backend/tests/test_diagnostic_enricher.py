@@ -181,3 +181,29 @@ def test_5_resolve_latest_video_and_cache_from_sqlite(tmp_path: Path):
     assert resolved["clip_count"] == 18
     assert resolved["file_path"] == latest_mp4
     assert resolved["cache_path"] == tmp_path / "latest18id_samples.json"
+
+
+def test_6_player_hp_ignores_grass_and_green_fx():
+    from app.cv_analyzer import _measure_player_hp_pixels
+
+    # Large green jungle foliage / green skill effect filling center -> MUST return 0 (not 15,000+)
+    grass_frame = np.full((1080, 1920, 3), (35, 195, 45), dtype=np.uint8)
+    assert _measure_player_hp_pixels(grass_frame) == 0
+
+    # Genuine horizontal green player HP bar in center -> MUST return realistic bar pixel count
+    bar_frame = np.full((1080, 1920, 3), (40, 40, 40), dtype=np.uint8)
+    cv2.rectangle(bar_frame, (900, 460), (1020, 472), (35, 225, 45), -1)  # 120x12 horizontal bar
+    hp_px = _measure_player_hp_pixels(bar_frame)
+    assert 1000 <= hp_px <= 2000, hp_px
+
+
+def test_7_colored_fx_in_countdown_roi_does_not_confirm_death():
+    from app.ocr_engine import scan_death_overlay
+
+    # Bright saturated yellow/orange spell FX in countdown ROI (no white text) -> MUST NOT confirm death
+    frame = np.full((720, 1280, 3), (45, 50, 45), dtype=np.uint8)
+    cv2.putText(frame, "41", (int(1280 * 0.475), int(720 * 0.735)), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (0, 220, 255), 3)
+    res = scan_death_overlay(frame, fast_mode=True)
+    assert res["death_overlay_confirmed"] is False
+    assert res["respawn_countdown"] is None
+

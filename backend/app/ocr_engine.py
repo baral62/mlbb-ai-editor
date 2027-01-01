@@ -465,43 +465,79 @@ def scan_death_overlay(frame: np.ndarray, fast_mode: bool = False) -> Dict[str, 
         }
 
     h, w = frame.shape[:2]
-    text_roi = frame[int(h * 0.635) : int(h * 0.680), int(w * 0.43) : int(w * 0.57)]
+    tight_text_roi = frame[int(h * 0.635) : int(h * 0.680), int(w * 0.43) : int(w * 0.57)]
+    wide_text_roi = frame[int(h * 0.61) : int(h * 0.69), int(w * 0.40) : int(w * 0.60)]
     num_roi = frame[int(h * 0.67) : int(h * 0.75), int(w * 0.46) : int(w * 0.54)]
 
-    # 1) Detect "View Death Replay" white/light-grey text (suppressing saturated spell FX)
+    def _has_death_text(txt: str) -> bool:
+        return (
+            ("view death replay" in txt)
+            or ("death replay" in txt)
+            or ("view death" in txt)
+            or ("replay" in txt)
+        )
+
+    # 1) Detect "View Death Replay" white/light-grey text (tight ROI first, then widened ROI + grayscale fallback)
     raw_text = ""
-    if text_roi.size > 0:
-        up = cv2.resize(text_roi, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    death_replay_text = False
+    for roi_img, psm_mode in ((tight_text_roi, "7"), (wide_text_roi, "6")):
+        if roi_img.size == 0 or death_replay_text:
+            continue
+        up = cv2.resize(roi_img, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
         hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
         mask = ((hsv[:, :, 1] <= 95) & (hsv[:, :, 2] >= 140)).astype(np.uint8) * 255
         inv = cv2.copyMakeBorder(255 - mask, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
         try:
-            raw_text = _clean_text(
+            cand_txt = _clean_text(
                 pytesseract.image_to_string(
                     inv,
-                    config="--oem 3 --psm 7 -l eng",
+                    config=f"--oem 3 --psm {psm_mode} -l eng",
                     timeout=1 if fast_mode else 2,
                 )
             )
         except Exception:
-            raw_text = ""
+            cand_txt = ""
+        if cand_txt:
+            raw_text = cand_txt
+        if _has_death_text(cand_txt):
+            death_replay_text = True
+            break
 
-    death_replay_text = (
-        ("view death replay" in raw_text)
-        or ("death replay" in raw_text)
-        or ("view death" in raw_text)
-        or ("replay" in raw_text)
-    )
+        # Grayscale fallback on widened ROI if HSV mask missed due to video compression
+        if psm_mode == "6":
+            tg = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+            _, tth = cv2.threshold(tg, 165, 255, cv2.THRESH_BINARY_INV)
+            tth = cv2.copyMakeBorder(tth, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+            try:
+                fb_text = _clean_text(
+                    pytesseract.image_to_string(
+                        tth,
+                        config="--oem 3 --psm 6 -l eng",
+                        timeout=1 if fast_mode else 2,
+                    )
+                )
+            except Exception:
+                fb_text = ""
+            if _has_death_text(fb_text):
+                raw_text = fb_text
+                death_replay_text = True
+                break
 
-    # 2) Detect large numeric respawn countdown directly underneath
+    # 2) Detect large numeric respawn countdown directly underneath using low-saturation white-digit filtering
     respawn_countdown: Optional[int] = None
     if num_roi.size > 0:
-        g = cv2.cvtColor(num_roi, cv2.COLOR_BGR2GRAY)
-        g = cv2.resize(g, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        thresholds = (185,) if fast_mode else (185, 160)
-        for thr in thresholds:
-            _, th = cv2.threshold(g, thr, 255, cv2.THRESH_BINARY_INV)
-            th = cv2.copyMakeBorder(th, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+        up_n = cv2.resize(num_roi, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        hsv_n = cv2.cvtColor(up_n, cv2.COLOR_BGR2HSV)
+        white_num_mask = ((hsv_n[:, :, 1] <= 110) & (hsv_n[:, :, 2] >= 150)).astype(np.uint8) * 255
+        candidates: List[np.ndarray] = [
+            cv2.copyMakeBorder(255 - white_num_mask, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+        ]
+        if not fast_mode:
+            ng = cv2.cvtColor(up_n, cv2.COLOR_BGR2GRAY)
+            _, nth = cv2.threshold(ng, 185, 255, cv2.THRESH_BINARY_INV)
+            candidates.append(cv2.copyMakeBorder(nth, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255))
+
+        for th in candidates:
             for psm in (("7",) if fast_mode else ("7", "8")):
                 try:
                     raw_num = pytesseract.image_to_string(

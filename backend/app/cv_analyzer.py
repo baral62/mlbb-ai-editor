@@ -32,7 +32,7 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
     hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
     # Saturated MLBB enemy hero HP red (wraps around 0/180 in OpenCV HSV)
-    red_mask = (((hue <= 8) | (hue >= 170)) & (sat >= 135) & (val >= 115)).astype(np.uint8) * 255
+    red_mask = (((hue <= 8) | (hue >= 170)) & (sat >= 115) & (val >= 100)).astype(np.uint8) * 255
 
     # Mask out top-left minimap (x < 21%, y < 32%) and bottom-right skill/K.O. HUD (x > 65%, y > 68%)
     rh, rw = roi.shape[:2]
@@ -90,7 +90,7 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
         pad_x1 = min(rw, bx + bw + right_ext)
         border_val = val[pad_y0:pad_y1, pad_x0:pad_x1]
         dark_ratio = float(np.mean(border_val < 75))
-        if dark_ratio < (0.30 if is_partial else 0.18):
+        if dark_ratio < (0.22 if is_partial else 0.12):
             continue
 
         red_px = int(np.count_nonzero(red_mask[by : by + bh, bx : bx + bw]))
@@ -104,15 +104,27 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
 
 
 def _measure_player_hp_pixels(frame_bgr: np.ndarray) -> int:
-    """Count green player HP bar pixels near screen center (Wanwan POV)."""
+    """
+    Measure green player HP bar pixels near screen center (Wanwan POV) using
+    horizontal HP-bar-shaped contour detection so grass, jungle foliage, and
+    green skill effects cannot inflate the measurement.
+    """
     h, w = frame_bgr.shape[:2]
-    crop = frame_bgr[int(h * 0.34) : int(h * 0.62), int(w * 0.40) : int(w * 0.60)]
+    crop = frame_bgr[int(h * 0.36) : int(h * 0.54), int(w * 0.43) : int(w * 0.57)]
     if crop.size == 0:
         return 0
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    green = (hue >= 38) & (hue <= 82) & (sat >= 120) & (val >= 110)
-    return int(np.count_nonzero(green))
+    green_mask = ((hue >= 38) & (hue <= 85) & (sat >= 95) & (val >= 110)).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(green_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_bw = max(24, int(w * 0.025))
+    max_bh = max(24, int(h * 0.03))
+    hp_px = 0
+    for cnt in contours:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if bw >= min_bw and 3 <= bh <= max_bh and (bw / max(1.0, float(bh))) >= 2.8:
+            hp_px += int(cv2.countNonZero(green_mask[by : by + bh, bx : bx + bw]))
+    return hp_px
 
 
 def compute_frame_metrics(
