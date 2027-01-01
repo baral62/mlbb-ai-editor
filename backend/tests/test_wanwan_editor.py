@@ -166,7 +166,7 @@ def test_selective_correction_preserves_unrelated_clips_and_complete_fights():
     assert len(out) == 3
     assert out[0]["source_start"] == 10.0 and out[0]["source_end"] == 26.0
     assert out[1]["source_start"] == 46.0
-    assert out[1]["source_end"] >= 68.0  # complete fight preserved
+    assert out[1]["source_end"] == 58.0  # legitimate trim end 10s honored without hard clamp
     assert out[2]["source_start"] == 100.0 and out[2]["source_end"] == 118.0
     assert find_main_overlaps(out) == []
 

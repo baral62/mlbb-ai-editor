@@ -188,6 +188,74 @@ def extract_wanwan_fights_from_samples(
             })
 
     # B) Active Wanwan enemy hero combat windows (strictly gated by fight_confidence when present)
+    MAX_SINGLE_FIGHT_WINDOW_SEC = 75.0
+
+    def _emit_or_split_window(w_start: float, w_end: float, w_peak: float) -> None:
+        if (w_end - w_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
+            if (w_end - w_start) >= 1.5 or w_peak >= 0.65:
+                raw_windows.append({
+                    "combat_start": w_start,
+                    "combat_end": w_end,
+                    "banner_end": w_end,
+                    "reason": f"enemy_hero_combat(conf={w_peak:.2f})",
+                })
+            return
+
+        # Oversized continuous window (>75s): signals stayed elevated across laning/roaming/farming.
+        # Split into discrete high-confidence fight bursts; reject if no strong combat anchors exist.
+        sub_samples = [
+            x for x in ordered
+            if not x.get("resampled") and w_start <= float(x["t"]) <= w_end
+        ]
+        in_burst = False
+        b_start = 0.0
+        b_end = 0.0
+        b_peak = 0.0
+        for x in sub_samples:
+            xt = float(x["t"])
+            has_strong_anchor = bool(
+                x.get("kda_kill_inc")
+                or x.get("kda_assist_inc")
+                or x.get("kda_death_inc")
+                or any(e.get("verified_visual") and not e.get("uncertain") for e in (x.get("events") or []))
+            )
+            if "fight_confidence" in x:
+                xscore = float(x.get("fight_confidence", 0.0))
+                strong = has_strong_anchor or (
+                    xscore >= 0.68
+                    and (int(x.get("enemy_hero_count", 1)) >= 1)
+                )
+            else:
+                xscore = float(x.get("combat_intensity", 0.0))
+                strong = has_strong_anchor or (xscore >= 0.55)
+
+            if strong:
+                if not in_burst:
+                    in_burst = True
+                    b_start = xt
+                    b_end = xt
+                    b_peak = xscore
+                else:
+                    b_end = xt
+                    b_peak = max(b_peak, xscore)
+            else:
+                if in_burst:
+                    if (b_end - b_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
+                        raw_windows.append({
+                            "combat_start": b_start,
+                            "combat_end": b_end,
+                            "banner_end": b_end,
+                            "reason": f"split_enemy_hero_combat(conf={b_peak:.2f})",
+                        })
+                    in_burst = False
+        if in_burst and (b_end - b_start) <= MAX_SINGLE_FIGHT_WINDOW_SEC:
+            raw_windows.append({
+                "combat_start": b_start,
+                "combat_end": b_end,
+                "banner_end": b_end,
+                "reason": f"split_enemy_hero_combat(conf={b_peak:.2f})",
+            })
+
     in_fight = False
     f_start = 0.0
     f_end = 0.0
@@ -215,21 +283,10 @@ def extract_wanwan_fights_from_samples(
                 peak_score = max(peak_score, score)
         else:
             if in_fight:
-                if (f_end - f_start) >= 1.5 or peak_score >= 0.65:
-                    raw_windows.append({
-                        "combat_start": f_start,
-                        "combat_end": f_end,
-                        "banner_end": f_end,
-                        "reason": f"enemy_hero_combat(conf={peak_score:.2f})",
-                    })
+                _emit_or_split_window(f_start, f_end, peak_score)
                 in_fight = False
-    if in_fight and ((f_end - f_start) >= 1.5 or peak_score >= 0.65):
-        raw_windows.append({
-            "combat_start": f_start,
-            "combat_end": f_end,
-            "banner_end": f_end,
-            "reason": f"enemy_hero_combat(conf={peak_score:.2f})",
-        })
+    if in_fight:
+        _emit_or_split_window(f_start, f_end, peak_score)
 
     if not raw_windows:
         return []

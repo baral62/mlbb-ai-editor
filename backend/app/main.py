@@ -283,6 +283,8 @@ def correct_clip(video_id: str, clip_id: str, body: ClipCorrectionRequest) -> Di
     return {
         "timeline": new_timeline,
         "reprocessed_clip_ids": res["reprocessed_clip_ids"],
+        "no_fights_found": bool(res.get("no_fights_found", False)),
+        "message": res.get("message", ""),
         "previews_approved": settings.get("previews_approved", False),
         "qc_report": qc,
     }

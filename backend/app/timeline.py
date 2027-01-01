@@ -42,12 +42,13 @@ def consolidate_clips(
     clips: List[Dict[str, Any]],
     duration: float,
     merge_gap_sec: float = MERGE_GAP_SEC,
+    max_merged_duration_sec: float = 120.0,
 ) -> List[Dict[str, Any]]:
     """
     Consolidate clips into strict original chronological order:
-    - Merge overlapping clips.
-    - Merge active clips with gaps <= merge_gap_sec (default 10.0s), retaining the entire gap footage.
-    - Guarantee every original frame appears at most once across active clips.
+    - Merge overlapping clips (always, to guarantee every original frame appears at most once).
+    - Merge active clips with gaps <= merge_gap_sec (default 10.0s), retaining the entire gap footage,
+      unless chain-merging non-overlapping clips would exceed max_merged_duration_sec (default 120s).
     - Keep soft-removed clips (`enabled=False`) so users can restore them, ordered chronologically.
     - Assign simple sequential preview numbers: 1, 2, 3, 4...
     """
@@ -89,10 +90,18 @@ def consolidate_clips(
 
         prev = merged_active[-1]
         gap = float(c["source_start"]) - float(prev["source_end"])
-        # Merge overlapping clips (gap <= 0) AND clips with gaps <= merge_gap_sec (10.0s)
-        if gap <= float(merge_gap_sec) + 1e-6:
-            new_start = round(min(float(prev["source_start"]), float(c["source_start"])), 2)
-            new_end = round(max(float(prev["source_end"]), float(c["source_end"])), 2)
+        candidate_start = round(min(float(prev["source_start"]), float(c["source_start"])), 2)
+        candidate_end = round(max(float(prev["source_end"]), float(c["source_end"])), 2)
+        candidate_dur = candidate_end - candidate_start
+
+        # Always merge overlapping clips (gap <= 0) to guarantee zero duplicate frames.
+        # Merge non-overlapping <= merge_gap_sec (10.0s) gaps only if total duration stays <= max_merged_duration_sec.
+        should_merge = (gap <= 1e-6) or (
+            gap <= float(merge_gap_sec) + 1e-6 and candidate_dur <= float(max_merged_duration_sec) + 1e-6
+        )
+        if should_merge:
+            new_start = candidate_start
+            new_end = candidate_end
             prev_end_was_later = float(prev["source_end"]) >= float(c["source_end"])
 
             comments = [x.strip() for x in (prev.get("comment", ""), c.get("comment", "")) if x and x.strip()]
@@ -121,46 +130,111 @@ def consolidate_clips(
     return combined
 
 
-def _parse_comment_adjustments(comment: str) -> Tuple[float, float]:
+def _parse_timestamp_token(token: str) -> Optional[float]:
+    tok = token.strip().lower().rstrip("s")
+    if ":" in tok:
+        parts = tok.split(":")
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if len(nums) == 2:
+            return nums[0] * 60.0 + nums[1]
+        if len(nums) == 3:
+            return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        return None
+    try:
+        return float(tok)
+    except ValueError:
+        return None
+
+
+def _parse_comment_instructions(comment: str) -> Dict[str, Any]:
     """
-    Parse simple user timing instructions from a clip comment.
-    Returns (start_delta, end_delta) in seconds:
-    - Negative start_delta moves start earlier; positive end_delta extends end later.
+    Parse user correction instructions from a clip comment:
+    - remove non-combat / remove walking / remove laning / remove roaming / remove farming / split
+    - trim start 10s / trim end 10s
+    - start earlier 5s / extend end 5s
+    - explicit time ranges (e.g. '01:10-01:35', '01:10 to 01:35', '70s-95s')
     """
     text = (comment or "").lower().strip()
+    res: Dict[str, Any] = {
+        "start_delta": 0.0,
+        "end_delta": 0.0,
+        "explicit_range": None,
+        "reextract_fights": False,
+    }
     if not text:
-        return 0.0, 0.0
+        return res
 
-    start_delta = 0.0
-    end_delta = 0.0
+    # 1. Explicit time range: e.g. "01:10-01:35", "01:10 to 01:35", "70s-95s"
+    m_range = re.search(
+        r"(\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?|\d+(?:\.\d+)?s)\s*(?:-|–|—|\bto\b)\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?|\d+(?:\.\d+)?s)",
+        text,
+    )
+    if m_range:
+        rs = _parse_timestamp_token(m_range.group(1))
+        re_ = _parse_timestamp_token(m_range.group(2))
+        if rs is not None and re_ is not None and re_ > rs:
+            res["explicit_range"] = (round(rs, 2), round(re_, 2))
 
-    # e.g. "start 4s earlier", "earlier 3s", "3s earlier", "more before"
-    m_earlier = re.search(r"(?:start\s+)?(\d+(?:\.\d+)?)\s*s?(?:ec|econds?)?\s*earlier|earlier\s*(?:by\s*)?(\d+(?:\.\d+)?)", text)
+    # 2. Non-combat removal / fight re-extraction triggers
+    if any(
+        k in text
+        for k in (
+            "remove non-combat",
+            "remove non combat",
+            "remove walking",
+            "remove laning",
+            "remove roaming",
+            "remove farming",
+            "only fight",
+            "only keep fight",
+            "split",
+            "too long",
+        )
+    ):
+        res["reextract_fights"] = True
+
+    # 3. Start earlier (negative start_delta)
+    m_earlier = re.search(
+        r"(?:start\s+)?(?:earlier\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*s?|(\d+(?:\.\d+)?)\s*s?(?:ec|econds?)?\s*earlier)",
+        text,
+    )
     if m_earlier:
         val = float(m_earlier.group(1) or m_earlier.group(2))
-        start_delta -= val
+        res["start_delta"] -= val
     elif any(k in text for k in ("earlier", "more before", "start sooner", "cut off start", "missed start")):
-        start_delta -= 3.0
+        res["start_delta"] -= 3.0
 
-    # e.g. "extend 4s", "end 3s later", "3s longer", "more after"
-    m_later = re.search(r"(?:extend|later|longer|add)\s*(?:by\s*)?(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*s?(?:ec|econds?)?\s*(?:later|longer|more)", text)
+    # 4. Extend end / later (positive end_delta)
+    m_later = re.search(
+        r"(?:extend\s+end|extend|later|longer|add)\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*s?|(\d+(?:\.\d+)?)\s*s?(?:ec|econds?)?\s*(?:later|longer|more)",
+        text,
+    )
     if m_later:
         val = float(m_later.group(1) or m_later.group(2))
-        end_delta += val
+        res["end_delta"] += val
     elif any(k in text for k in ("extend", "later", "longer", "more after", "banner cut", "cut off end")):
-        end_delta += 3.0
+        res["end_delta"] += 3.0
 
-    # e.g. "trim start 2s"
-    m_trim_s = re.search(r"trim\s+start\s*(?:by\s*)?(\d+(?:\.\d+)?)", text)
+    # 5. Trim start (positive start_delta)
+    m_trim_s = re.search(r"(?:trim|cut)\s+start\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*s?", text)
     if m_trim_s:
-        start_delta += float(m_trim_s.group(1))
+        res["start_delta"] += float(m_trim_s.group(1))
 
-    # e.g. "trim end 2s"
-    m_trim_e = re.search(r"trim\s+end\s*(?:by\s*)?(\d+(?:\.\d+)?)", text)
+    # 6. Trim end (negative end_delta)
+    m_trim_e = re.search(r"(?:trim|cut)\s+end\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*s?", text)
     if m_trim_e:
-        end_delta -= float(m_trim_e.group(1))
+        res["end_delta"] -= float(m_trim_e.group(1))
 
-    return start_delta, end_delta
+    return res
+
+
+def _parse_comment_adjustments(comment: str) -> Tuple[float, float]:
+    """Backward-compatible wrapper returning (start_delta, end_delta)."""
+    parsed = _parse_comment_instructions(comment)
+    return float(parsed["start_delta"]), float(parsed["end_delta"])
 
 
 def apply_selective_correction(
@@ -175,9 +249,17 @@ def apply_selective_correction(
     """
     Selective clip correction:
     - Reprocesses ONLY the selected clip and directly affected neighboring clips.
-    - Preserves all unrelated clips and cached analysis.
-    - Preserves complete fights (never trims inside combat or banner windows).
-    - Reapplies consolidation, strict chronological order, and duplicate validation.
+    - On 'regenerate':
+      * Explicit time ranges set exact bounded [start, end].
+      * Non-combat removal comments (or empty/default regenerate with cached_samples)
+        re-run extract_wanwan_fights_from_samples() inside the selected clip window,
+        splitting mega-clips into separate confirmed Wanwan fights and removing
+        roaming, laning, walking, minion farming, and jungle farming.
+      * Legitimate start/end trimming ('trim start 10s', 'trim end 10s', 'start earlier 5s',
+        'extend end 5s') is applied directly without hard-clamping back to old timestamps.
+      * Never invents fight intervals: if no confirmed fight exists in the window,
+        removes the invalid clip and returns no_fights_found=True.
+    - Preserves unrelated clips, original audio, chronological order, and duplicate validation.
     """
     target_idx = next((i for i, c in enumerate(clips) if c["id"] == clip_id), None)
     if target_idx is None:
@@ -189,61 +271,113 @@ def apply_selective_correction(
 
     if action == "comment":
         target["comment"] = comment.strip()
-        # Preserve unrelated clips; still ensure numbering & chronology
         consolidated = consolidate_clips(updated, duration, merge_gap_sec=merge_gap_sec)
-        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids}
+        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids, "no_fights_found": False, "message": "Comment saved."}
 
     if action == "remove":
         target["enabled"] = False
         if comment.strip():
             target["comment"] = comment.strip()
         consolidated = consolidate_clips(updated, duration, merge_gap_sec=merge_gap_sec)
-        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids}
+        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids, "no_fights_found": False, "message": "Clip removed."}
 
     if action == "restore":
         target["enabled"] = True
         if comment.strip():
             target["comment"] = comment.strip()
         consolidated = consolidate_clips(updated, duration, merge_gap_sec=merge_gap_sec)
-        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids}
+        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids, "no_fights_found": False, "message": "Clip restored."}
 
     if action == "regenerate":
         if comment.strip():
             target["comment"] = comment.strip()
         effective_comment = target.get("comment", "")
-        s_delta, e_delta = _parse_comment_adjustments(effective_comment)
+        inst = _parse_comment_instructions(effective_comment)
+        s_delta = float(inst["start_delta"])
+        e_delta = float(inst["end_delta"])
+        explicit_range = inst["explicit_range"]
+        reextract = bool(inst["reextract_fights"])
 
         cur_start = float(target["source_start"])
         cur_end = float(target["source_end"])
-        combat_start = float(target.get("combat_start", cur_start))
-        combat_end = float(target.get("combat_end", cur_end))
-        banner_end = float(target.get("banner_end", combat_end))
+        max_dur = float(duration) if duration and duration > 0 else cur_end
 
-        # Local cached-sample refinement around the selected clip only (no full re-analysis)
-        if s_delta == 0.0 and e_delta == 0.0 and cached_samples:
-            # Check if cached samples show nearby combat/banners right outside current bounds
-            for s in cached_samples:
-                st = float(s["t"])
-                if cur_start - 5.0 <= st < cur_start and float(s.get("combat_intensity", 0.0)) >= 0.28:
-                    combat_start = min(combat_start, st)
-                if cur_end < st <= cur_end + 5.0 and (s.get("banner_active") or float(s.get("combat_intensity", 0.0)) >= 0.28):
-                    banner_end = max(banner_end, st)
+        # Case 1: Explicit time range requested (e.g. "01:10-01:35" or "70s-95s")
+        if explicit_range is not None:
+            new_start = max(0.0, min(explicit_range[0], max_dur - 0.5))
+            new_end = min(max_dur, max(explicit_range[1], new_start + 0.5))
+            target["source_start"] = round(new_start, 2)
+            target["source_end"] = round(new_end, 2)
+            target["combat_start"] = round(new_start, 2)
+            target["combat_end"] = round(new_end, 2)
+            target["banner_end"] = round(new_end, 2)
+            if cached_samples:
+                target["entry_signature"] = _nearest_sig(cached_samples, new_start)
+                target["exit_signature"] = _nearest_sig(cached_samples, new_end)
+            consolidated = consolidate_clips(updated, max_dur, merge_gap_sec=merge_gap_sec)
+            return {
+                "clips": consolidated,
+                "reprocessed_clip_ids": affected_ids,
+                "no_fights_found": False,
+                "message": f"Updated clip range to {new_start:.2f}s–{new_end:.2f}s.",
+            }
 
-        new_start = max(0.0, cur_start + s_delta)
-        new_end = min(duration, cur_end + e_delta)
+        # Case 2: Re-extract confirmed Wanwan fights from cached_samples inside the selected clip window
+        # (triggered by non-combat removal comments OR default regenerate when cached_samples exist and no trim delta)
+        if cached_samples and (reextract or (s_delta == 0.0 and e_delta == 0.0)):
+            from .analyzer import extract_wanwan_fights_from_samples
 
-        # Preserve complete fights even after manual corrections:
-        # Never cut into combat or banners, and keep at least 5s before combat & 5s after combat/banners
-        required_start = max(0.0, combat_start - PRE_COMBAT_BUFFER_SEC)
-        required_end = min(duration, max(combat_end, banner_end) + POST_COMBAT_BUFFER_SEC)
-        new_start = min(new_start, required_start)
-        new_end = max(new_end, required_end)
+            window_samples = [
+                s for s in cached_samples
+                if cur_start - 1.0 <= float(s["t"]) <= cur_end + 1.0
+            ]
+            re_clips = extract_wanwan_fights_from_samples(
+                window_samples,
+                duration=max_dur,
+                pre_buffer=PRE_COMBAT_BUFFER_SEC,
+                post_buffer=POST_COMBAT_BUFFER_SEC,
+            )
+
+            if not re_clips:
+                # Never invent fight intervals: remove the non-combat clip and report clearly
+                remaining = [c for i, c in enumerate(updated) if i != target_idx]
+                consolidated = consolidate_clips(remaining, max_dur, merge_gap_sec=merge_gap_sec)
+                return {
+                    "clips": consolidated,
+                    "reprocessed_clip_ids": affected_ids,
+                    "no_fights_found": True,
+                    "message": "No confirmed Wanwan fights found in the selected clip window.",
+                }
+
+            # Apply any optional trim/extend delta to the re-extracted clip(s)
+            for rc in re_clips:
+                rc["comment"] = effective_comment
+                if s_delta != 0.0 or e_delta != 0.0:
+                    rs = max(0.0, float(rc["source_start"]) + s_delta)
+                    re_ = min(max_dur, float(rc["source_end"]) + e_delta)
+                    if re_ > rs + 0.5:
+                        rc["source_start"] = round(rs, 2)
+                        rc["source_end"] = round(re_, 2)
+
+            # Replace ONLY the selected clip with the newly extracted confirmed fight clip(s)
+            new_list = updated[:target_idx] + re_clips + updated[target_idx + 1 :]
+            consolidated = consolidate_clips(new_list, max_dur, merge_gap_sec=merge_gap_sec)
+            return {
+                "clips": consolidated,
+                "reprocessed_clip_ids": affected_ids + [rc["id"] for rc in re_clips],
+                "no_fights_found": False,
+                "message": f"Re-extracted {len(re_clips)} confirmed fight clip(s) from selected window.",
+            }
+
+        # Case 3: Direct start/end trimming or extending (no hard clamp restoring old timestamps)
+        new_start = max(0.0, min(cur_start + s_delta, max_dur - 0.5))
+        new_end = min(max_dur, max(cur_end + e_delta, new_start + 0.5))
 
         target["source_start"] = round(new_start, 2)
         target["source_end"] = round(new_end, 2)
-        target["combat_start"] = round(combat_start, 2)
-        target["combat_end"] = round(combat_end, 2)
-        target["banner_end"] = round(banner_end, 2)
+        target["combat_start"] = round(max(new_start, min(float(target.get("combat_start", new_start)), new_end)), 2)
+        target["combat_end"] = round(min(new_end, max(float(target.get("combat_end", new_end)), new_start)), 2)
+        target["banner_end"] = round(min(new_end, max(float(target.get("banner_end", new_end)), target["combat_end"])), 2)
         if cached_samples:
             target["entry_signature"] = _nearest_sig(cached_samples, new_start)
             target["exit_signature"] = _nearest_sig(cached_samples, new_end)
@@ -258,7 +392,12 @@ def apply_selective_correction(
                     if max(gap_left, gap_right) <= merge_gap_sec:
                         affected_ids.append(nb["id"])
 
-        consolidated = consolidate_clips(updated, duration, merge_gap_sec=merge_gap_sec)
-        return {"clips": consolidated, "reprocessed_clip_ids": affected_ids}
+        consolidated = consolidate_clips(updated, max_dur, merge_gap_sec=merge_gap_sec)
+        return {
+            "clips": consolidated,
+            "reprocessed_clip_ids": affected_ids,
+            "no_fights_found": False,
+            "message": f"Adjusted clip to {new_start:.2f}s–{new_end:.2f}s.",
+        }
 
     raise ValueError(f"Unsupported correction action: {action}")
