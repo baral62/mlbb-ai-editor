@@ -195,15 +195,15 @@ def test_nobody_dies_and_death_fights_generate_chronological_merged_clips():
     # Unsuccessful fight (nobody dies) at 20..22s
     for t in (20, 21, 22):
         samples[t]["fight_confidence"] = 0.78
-    # Another fight 8s later (35..36s) -> gap after 5s padding overlaps / <=10s -> merges cleanly
-    samples[35]["kda_death_inc"] = True
+    # Another fight 8s later (t=30s -> actual gap 30 - 22 = 8s <= 10s -> merges cleanly)
+    samples[30]["kda_death_inc"] = True
     # Separate assist fight at 90s
     samples[90]["kda_assist_inc"] = True
 
     raw = extract_wanwan_fights_from_samples(samples, duration=120.0)
     clips = consolidate_clips(raw, duration=120.0, merge_gap_sec=10.0)
     assert len(clips) == 2
-    assert clips[0]["source_start"] <= 15.0 and clips[0]["source_end"] >= 40.0
+    assert clips[0]["source_start"] <= 15.0 and clips[0]["source_end"] == 33.0
     assert clips[1]["source_start"] <= 85.0 and clips[1]["source_end"] >= 95.0
     assert find_main_overlaps(clips) == []
 

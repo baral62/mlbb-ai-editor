@@ -167,6 +167,91 @@ def _render_segment(
     return out_path
 
 
+CROSS_DISSOLVE_SEC = 1.0
+
+
+def build_cross_dissolve_filter_complex(
+    durations: List[float],
+    transition_sec: float = CROSS_DISSOLVE_SEC,
+) -> Tuple[str, str, str, float, List[float]]:
+    """
+    Build an FFmpeg filter_complex string for genuine overlapping Cross Dissolve
+    (`xfade=transition=fade`) + matching audio crossfade (`acrossfade`) across N clips.
+    Returns (filter_complex, final_v_label, final_a_label, expected_duration, transition_durations).
+    """
+    n = len(durations)
+    if n < 2:
+        raise ValueError("Cross dissolve requires at least 2 clips.")
+
+    parts: List[str] = []
+    for i in range(n):
+        parts.append(f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS[v{i}in]")
+        parts.append(f"[{i}:a]asetpts=PTS-STARTPTS[a{i}in]")
+
+    running_dur = float(durations[0])
+    v_prev = "v0in"
+    a_prev = "a0in"
+    t_durs: List[float] = []
+
+    for i in range(1, n):
+        d_next = float(durations[i])
+        # Use exact transition_sec (1.0s) for normal clips; clamp safely only for very short clips (<2.5s)
+        t_dur = round(min(float(transition_sec), running_dur * 0.4, d_next * 0.4), 3)
+        t_dur = max(0.05, t_dur)
+        offset = max(0.0, round(running_dur - t_dur, 3))
+        v_out = f"vx{i}"
+        a_out = f"ax{i}"
+        parts.append(f"[{v_prev}][v{i}in]xfade=transition=fade:duration={t_dur:.3f}:offset={offset:.3f}[{v_out}]")
+        parts.append(f"[{a_prev}][a{i}in]acrossfade=d={t_dur:.3f}:c1=tri:c2=tri[{a_out}]")
+        v_prev = v_out
+        a_prev = a_out
+        running_dur = round(running_dur + d_next - t_dur, 3)
+        t_durs.append(t_dur)
+
+    return ";".join(parts), v_prev, a_prev, running_dur, t_durs
+
+
+def merge_segments_with_cross_dissolve(
+    segment_paths: List[Path],
+    out_file: Path,
+    out_fps: float = 30.0,
+    transition_sec: float = CROSS_DISSOLVE_SEC,
+) -> Dict[str, Any]:
+    """
+    Merge 2+ pre-rendered segments using genuine 1.0-second Cross Dissolve (xfade + acrossfade).
+    """
+    if len(segment_paths) == 1:
+        shutil.copy2(segment_paths[0], out_file)
+        dur = float(probe_video(segment_paths[0]).get("duration") or 0.0)
+        return {"expected_duration": dur, "transition_durations": [], "filter_complex": ""}
+
+    durations = [max(0.2, float(probe_video(p).get("duration") or 0.2)) for p in segment_paths]
+    fc, v_label, a_label, expected_dur, t_durs = build_cross_dissolve_filter_complex(
+        durations, transition_sec=transition_sec
+    )
+
+    cmd: List[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for p in segment_paths:
+        cmd += ["-i", str(p)]
+    cmd += [
+        "-filter_complex", fc,
+        "-map", f"[{v_label}]",
+        "-map", f"[{a_label}]",
+        "-r", f"{out_fps}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-threads", "2",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        str(out_file),
+    ]
+    _run_ffmpeg(cmd)
+    return {
+        "expected_duration": expected_dur,
+        "transition_durations": t_durs,
+        "filter_complex": fc,
+    }
+
+
 def render_export(
     video_id: str,
     src_path: Path,
@@ -179,8 +264,7 @@ def render_export(
     """
     Merge approved chronological clips into one final MP4.
     - Re-validates chronology & zero repeated frames before rendering.
-    - Applies smooth fade-out/fade-in + matching audio fades ONLY between separate clips.
-    - Never reuses source frames for transitions.
+    - Applies genuine 1.0-second Cross Dissolve (xfade + acrossfade) between consecutive clips.
     - Sequential low-memory rendering with temp file cleanup.
     """
     def report(pct: int, stage: str, msg: str) -> None:
@@ -216,15 +300,10 @@ def render_export(
     work_dir = CHUNK_DIR / f"exp_{export_id}"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # Precompute boundary fade durations between consecutive separate clips
     n = len(active)
-    fade_ins = [0.0] * n
-    fade_outs = [0.0] * n
     transition_scores: List[float] = []
     for i in range(n - 1):
-        fade_dur, sim = _choose_transition_fade(active[i], active[i + 1])
-        fade_outs[i] = fade_dur
-        fade_ins[i + 1] = fade_dur
+        _, sim = _choose_transition_fade(active[i], active[i + 1])
         transition_scores.append(sim)
 
     segment_paths: List[Path] = []
@@ -233,6 +312,7 @@ def render_export(
             pct = 10 + int((i / max(1, n)) * 72)
             report(pct, f"Rendering clip {clip['index']}/{n}", f"{clip['source_start']:.2f}s–{clip['source_end']:.2f}s")
             seg_path = work_dir / f"seg_{i:04d}.mp4"
+            # Render clean clips without fade-to-black; 1.0s Cross Dissolve is applied during merge
             _render_segment(
                 src_path=src_path,
                 out_path=seg_path,
@@ -242,30 +322,20 @@ def render_export(
                 out_h=out_h,
                 out_fps=out_fps,
                 has_src_audio=has_src_audio,
-                fade_in_dur=fade_ins[i],
-                fade_out_dur=fade_outs[i],
+                fade_in_dur=0.0,
+                fade_out_dur=0.0,
                 keep_audio=keep_audio,
             )
             segment_paths.append(seg_path)
 
-        report(86, "Merging clips", f"Concatenating {len(segment_paths)} chronological clip(s)...")
+        report(86, "Merging clips", f"Applying 1.0s Cross Dissolve across {len(segment_paths)} chronological clip(s)...")
         out_file = EXPORT_DIR / f"{video_id}_{export_id}_{preset}.mp4"
-        if len(segment_paths) == 1:
-            shutil.copy2(segment_paths[0], out_file)
-        else:
-            concat_list = work_dir / "concat.txt"
-            concat_list.write_text(
-                "\n".join(f"file '{p.as_posix()}'" for p in segment_paths),
-                encoding="utf-8",
-            )
-            _run_ffmpeg([
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "concat", "-safe", "0",
-                "-i", str(concat_list),
-                "-c", "copy",
-                "-movflags", "+faststart",
-                str(out_file),
-            ])
+        merge_segments_with_cross_dissolve(
+            segment_paths=segment_paths,
+            out_file=out_file,
+            out_fps=out_fps,
+            transition_sec=CROSS_DISSOLVE_SEC,
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 

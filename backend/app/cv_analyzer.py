@@ -242,3 +242,72 @@ def compute_signature_similarity(sig_a: Dict[str, Any], sig_b: Dict[str, Any]) -
     env_sim = float(sum(min(x, y) for x, y in zip(ha, hb))) if (len(ha) == len(hb) and ha) else 0.5
 
     return round(max(0.0, min(1.0, dir_sim * 0.35 + pos_sim * 0.30 + env_sim * 0.35)), 4)
+
+
+def detect_player_alive_signals(frame: np.ndarray) -> Dict[str, Any]:
+    """
+    Multi-signal visual check for player alive/respawn confirmation:
+    1. `player_own_hp_bar_visible`: strictly checks the centered self-HP bar region
+       above the player's own hero (x=0.43..0.57, y=0.36..0.54) for a horizontal green bar.
+       Ally HP bars (blue/cyan or off-center) are explicitly excluded.
+    2. `player_hero_visible`: checks that the center hero region (x=0.42..0.58, y=0.40..0.62)
+       has normal color saturation (not desaturated/greyed-out dead screen).
+    3. `recall_regen_active`: checks bottom-center Recall/Regen controls (x=0.42..0.58, y=0.78..0.96)
+       for normal active color/brightness (not dimmed while dead).
+    """
+    if frame is None or frame.size == 0:
+        return {
+            "player_own_hp_bar_visible": False,
+            "player_hero_visible": False,
+            "recall_regen_active": False,
+            "own_hp_green_pixels": 0,
+        }
+
+    h, w = frame.shape[:2]
+
+    # 1. Player's OWN green HP bar strictly in the centered self-hero band
+    hp_roi = frame[int(h * 0.36) : int(h * 0.54), int(w * 0.43) : int(w * 0.57)]
+    own_hp_visible = False
+    own_hp_px = 0
+    if hp_roi.size > 0:
+        hp_hsv = cv2.cvtColor(hp_roi, cv2.COLOR_BGR2HSV)
+        # MLBB self-HP bar is bright green (H in 38..85), distinct from ally blue/cyan (H > 90)
+        green_mask = (
+            (hp_hsv[:, :, 0] >= 38)
+            & (hp_hsv[:, :, 0] <= 85)
+            & (hp_hsv[:, :, 1] >= 95)
+            & (hp_hsv[:, :, 2] >= 110)
+        ).astype(np.uint8) * 255
+        own_hp_px = int(cv2.countNonZero(green_mask))
+        # Verify horizontal bar geometry so green grass/foliage does not false-trigger
+        contours, _ = cv2.findContours(green_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_bw = max(24, int(w * 0.025))
+        for cnt in contours:
+            _, _, bw, bh = cv2.boundingRect(cnt)
+            if bw >= min_bw and 3 <= bh <= max(24, int(h * 0.03)) and (bw / max(1.0, float(bh))) >= 2.8:
+                own_hp_visible = True
+                break
+
+    # 2. Player hero visibility in center playfield (dead screen is desaturated/grey)
+    hero_roi = frame[int(h * 0.40) : int(h * 0.62), int(w * 0.42) : int(w * 0.58)]
+    player_hero_visible = False
+    if hero_roi.size > 0:
+        hero_hsv = cv2.cvtColor(hero_roi, cv2.COLOR_BGR2HSV)
+        mean_sat = float(np.mean(hero_hsv[:, :, 1]))
+        mean_val = float(np.mean(hero_hsv[:, :, 2]))
+        player_hero_visible = (mean_sat >= 45.0) and (mean_val >= 55.0)
+
+    # 3. Recall & Regen controls active in bottom-center HUD
+    ctrl_roi = frame[int(h * 0.78) : int(h * 0.96), int(w * 0.42) : int(w * 0.58)]
+    recall_regen_active = False
+    if ctrl_roi.size > 0:
+        ctrl_hsv = cv2.cvtColor(ctrl_roi, cv2.COLOR_BGR2HSV)
+        active_px = np.mean((ctrl_hsv[:, :, 1] >= 70) & (ctrl_hsv[:, :, 2] >= 90))
+        recall_regen_active = float(active_px) >= 0.06
+
+    return {
+        "player_own_hp_bar_visible": own_hp_visible,
+        "player_hero_visible": player_hero_visible,
+        "recall_regen_active": recall_regen_active,
+        "own_hp_green_pixels": own_hp_px,
+    }

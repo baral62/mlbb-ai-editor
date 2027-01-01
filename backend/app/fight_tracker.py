@@ -271,3 +271,99 @@ def compute_fight_confidence(
         "player_participating": player_participating or player_hp_reduced or kda_kill or kda_assist or kda_death,
         "reasons": reasons,
     }
+
+
+class DeathRespawnTracker:
+    """
+    Reliable state machine for player Death and Respawn detection:
+    - Enters DEAD when `death_overlay_confirmed` ("View Death Replay" + numeric countdown)
+      or confirmed `kda_death_inc` is observed.
+    - Tracks decreasing countdown values across consecutive samples; stays DEAD while countdown is visible.
+    - Countdown disappearance alone NEVER confirms respawn.
+    - Respawn requires multi-signal alive confirmation (countdown absent + player hero visible +
+      player's own centered HP bar visible + Recall/Regen controls active) across 2 consecutive frames.
+    - If confirmation is unreliable, remains DEAD / unconfirmed.
+    """
+
+    def __init__(self, confirm_frames: int = 2) -> None:
+        self.state: str = "ALIVE"
+        self.confirm_frames = max(2, int(confirm_frames))
+        self.death_timestamp: Optional[float] = None
+        self.last_countdown: Optional[int] = None
+        self._alive_streak: int = 0
+        self._first_alive_ts: Optional[float] = None
+        self.confirmed_intervals: List[Tuple[float, Optional[float]]] = []
+
+    def update(
+        self,
+        t: float,
+        *,
+        death_overlay_confirmed: bool = False,
+        respawn_countdown: Optional[int] = None,
+        kda_death_inc: bool = False,
+        player_hero_visible: bool = False,
+        player_own_hp_bar_visible: bool = False,
+        recall_regen_active: bool = False,
+    ) -> Dict[str, Any]:
+        death_confirmed_now = False
+        respawn_confirmed_now = False
+        countdown_decreasing = False
+
+        if self.state == "ALIVE":
+            if death_overlay_confirmed or kda_death_inc:
+                self.state = "DEAD"
+                self.death_timestamp = float(t)
+                self.last_countdown = respawn_countdown
+                self._alive_streak = 0
+                self._first_alive_ts = None
+                self.confirmed_intervals.append((float(t), None))
+                death_confirmed_now = True
+        else:
+            # Currently DEAD
+            if death_overlay_confirmed or (respawn_countdown is not None and respawn_countdown >= 1):
+                # Track decreasing countdown values
+                if respawn_countdown is not None:
+                    if self.last_countdown is None or respawn_countdown <= self.last_countdown:
+                        countdown_decreasing = (
+                            self.last_countdown is not None and respawn_countdown < self.last_countdown
+                        )
+                        self.last_countdown = respawn_countdown
+                # Still dead — reset any partial respawn streak
+                self._alive_streak = 0
+                self._first_alive_ts = None
+            else:
+                # Countdown is NOT visible — NEVER confirm respawn on disappearance alone!
+                # Require ALL multi-signal alive checks across consecutive frames.
+                all_alive_signals = (
+                    player_hero_visible
+                    and player_own_hp_bar_visible
+                    and recall_regen_active
+                )
+                if all_alive_signals:
+                    if self._alive_streak == 0:
+                        self._first_alive_ts = float(t)
+                    self._alive_streak += 1
+                    if self._alive_streak >= self.confirm_frames:
+                        respawn_ts = self._first_alive_ts if self._first_alive_ts is not None else float(t)
+                        self.state = "ALIVE"
+                        self.last_countdown = None
+                        self._alive_streak = 0
+                        self._first_alive_ts = None
+                        if self.confirmed_intervals:
+                            td, _ = self.confirmed_intervals[-1]
+                            self.confirmed_intervals[-1] = (td, respawn_ts)
+                        respawn_confirmed_now = True
+                else:
+                    # Unreliable confirmation -> remain DEAD / unconfirmed
+                    self._alive_streak = 0
+                    self._first_alive_ts = None
+
+        return {
+            "state": self.state,
+            "is_dead": self.state == "DEAD",
+            "death_confirmed": death_confirmed_now,
+            "respawn_confirmed": respawn_confirmed_now,
+            "countdown_decreasing": countdown_decreasing,
+            "last_countdown": self.last_countdown,
+            "respawn_timestamp": self.confirmed_intervals[-1][1] if (respawn_confirmed_now and self.confirmed_intervals) else None,
+        }

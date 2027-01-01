@@ -63,9 +63,9 @@ def test_wanwan_local_knowledge_available_offline():
 
 def test_ten_second_gap_merging_retains_entire_gap():
     clips = [
-        _clip("c1", 10.0, 25.0),
-        _clip("c2", 35.0, 50.0),  # gap = 10.0s -> MUST merge and retain 25..35
-        _clip("c3", 62.0, 80.0),  # gap = 12.0s -> MUST stay separate
+        {"id": "c1", "source_start": 10.0, "source_end": 25.0, "combat_start": 15.0, "combat_end": 20.0, "banner_end": 20.0, "enabled": True},
+        {"id": "c2", "source_start": 25.0, "source_end": 50.0, "combat_start": 30.0, "combat_end": 45.0, "banner_end": 45.0, "enabled": True},  # actual gap = 10.0s -> MUST merge
+        {"id": "c3", "source_start": 52.0, "source_end": 80.0, "combat_start": 57.0, "combat_end": 75.0, "banner_end": 75.0, "enabled": True},  # actual gap = 12.0s -> MUST stay separate
     ]
     out = consolidate_clips(clips, duration=120.0, merge_gap_sec=10.0)
     assert len(out) == 2
@@ -73,7 +73,7 @@ def test_ten_second_gap_merging_retains_entire_gap():
     assert out[0]["source_start"] == 10.0
     assert out[0]["source_end"] == 50.0
     assert out[1]["index"] == 2
-    assert out[1]["source_start"] == 62.0
+    assert out[1]["source_start"] == 52.0
     assert out[1]["source_end"] == 80.0
     assert find_main_overlaps(out) == []
 

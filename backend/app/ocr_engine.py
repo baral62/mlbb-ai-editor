@@ -445,3 +445,86 @@ def scan_banner_frame(
         "assist_match": assist_match,
         "events": events,
     }
+
+
+def scan_death_overlay(frame: np.ndarray, fast_mode: bool = False) -> Dict[str, Any]:
+    """
+    Detect MLBB's player death overlay in the calibrated central-lower screen region:
+    1) "View Death Replay" text (y=0.635..0.680, x=0.43..0.57) using low-saturation
+       white-text HSV isolation so bright colored spell effects behind the text do not obscure it.
+    2) Large numeric respawn countdown directly underneath it (y=0.67..0.75, x=0.46..0.54).
+
+    BOTH must be detected in their respective regions to confirm player death (`death_overlay_confirmed=True`).
+    """
+    if frame is None or frame.size == 0:
+        return {
+            "death_replay_text": False,
+            "respawn_countdown": None,
+            "death_overlay_confirmed": False,
+            "raw_text": "",
+        }
+
+    h, w = frame.shape[:2]
+    text_roi = frame[int(h * 0.635) : int(h * 0.680), int(w * 0.43) : int(w * 0.57)]
+    num_roi = frame[int(h * 0.67) : int(h * 0.75), int(w * 0.46) : int(w * 0.54)]
+
+    # 1) Detect "View Death Replay" white/light-grey text (suppressing saturated spell FX)
+    raw_text = ""
+    if text_roi.size > 0:
+        up = cv2.resize(text_roi, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 1] <= 95) & (hsv[:, :, 2] >= 140)).astype(np.uint8) * 255
+        inv = cv2.copyMakeBorder(255 - mask, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+        try:
+            raw_text = _clean_text(
+                pytesseract.image_to_string(
+                    inv,
+                    config="--oem 3 --psm 7 -l eng",
+                    timeout=1 if fast_mode else 2,
+                )
+            )
+        except Exception:
+            raw_text = ""
+
+    death_replay_text = (
+        ("view death replay" in raw_text)
+        or ("death replay" in raw_text)
+        or ("view death" in raw_text)
+        or ("replay" in raw_text)
+    )
+
+    # 2) Detect large numeric respawn countdown directly underneath
+    respawn_countdown: Optional[int] = None
+    if num_roi.size > 0:
+        g = cv2.cvtColor(num_roi, cv2.COLOR_BGR2GRAY)
+        g = cv2.resize(g, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        thresholds = (185,) if fast_mode else (185, 160)
+        for thr in thresholds:
+            _, th = cv2.threshold(g, thr, 255, cv2.THRESH_BINARY_INV)
+            th = cv2.copyMakeBorder(th, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+            for psm in (("7",) if fast_mode else ("7", "8")):
+                try:
+                    raw_num = pytesseract.image_to_string(
+                        th,
+                        config=f"--oem 3 --psm {psm} -c tessedit_char_whitelist=0123456789",
+                        timeout=1 if fast_mode else 2,
+                    ).strip()
+                except Exception:
+                    continue
+                m = re.search(r"\d+", raw_num)
+                if m:
+                    val = int(m.group(0))
+                    if 1 <= val <= 90:
+                        respawn_countdown = val
+                        break
+            if respawn_countdown is not None:
+                break
+
+    death_overlay_confirmed = bool(death_replay_text and respawn_countdown is not None)
+    return {
+        "death_replay_text": death_replay_text,
+        "respawn_countdown": respawn_countdown,
+        "death_overlay_confirmed": death_overlay_confirmed,
+        "raw_text": raw_text,
+    }
+

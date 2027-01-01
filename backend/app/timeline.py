@@ -89,15 +89,22 @@ def consolidate_clips(
             continue
 
         prev = merged_active[-1]
-        gap = float(c["source_start"]) - float(prev["source_end"])
+        # Calculate actual gap using ORIGINAL fight end and next fight start BEFORE adding buffers
+        prev_fight_end = max(
+            float(prev.get("combat_end", prev["source_end"])),
+            float(prev.get("banner_end", prev.get("combat_end", prev["source_end"]))),
+        )
+        next_fight_start = float(c.get("combat_start", c["source_start"]))
+        actual_gap = next_fight_start - prev_fight_end
+
         candidate_start = round(min(float(prev["source_start"]), float(c["source_start"])), 2)
         candidate_end = round(max(float(prev["source_end"]), float(c["source_end"])), 2)
         candidate_dur = candidate_end - candidate_start
 
-        # Always merge overlapping clips (gap <= 0) to guarantee zero duplicate frames.
-        # Merge non-overlapping <= merge_gap_sec (10.0s) gaps only if total duration stays <= max_merged_duration_sec.
-        should_merge = (gap <= 1e-6) or (
-            gap <= float(merge_gap_sec) + 1e-6 and candidate_dur <= float(max_merged_duration_sec) + 1e-6
+        # Always merge overlapping actual fights (actual_gap <= 0) to guarantee zero duplicate frames.
+        # Merge separate fights only if actual_gap <= merge_gap_sec (10.0s) AND total duration <= max_merged_duration_sec.
+        should_merge = (actual_gap <= 1e-6) or (
+            actual_gap <= float(merge_gap_sec) + 1e-6 and candidate_dur <= float(max_merged_duration_sec) + 1e-6
         )
         if should_merge:
             new_start = candidate_start
@@ -120,6 +127,14 @@ def consolidate_clips(
                 "exit_signature": (prev.get("exit_signature") if prev_end_was_later else c.get("exit_signature")) or {},
             }
         else:
+            # Keep as separate clips, but prevent duplicate footage if only their buffers overlap
+            if float(prev["source_end"]) > float(c["source_start"]):
+                mid = round(
+                    max(prev_fight_end, min(next_fight_start, (float(prev["source_end"]) + float(c["source_start"])) / 2.0)),
+                    2,
+                )
+                prev["source_end"] = mid
+                c["source_start"] = mid
             merged_active.append(c)
 
     # Combine active + soft-removed in chronological order and assign simple 1, 2, 3... numbering

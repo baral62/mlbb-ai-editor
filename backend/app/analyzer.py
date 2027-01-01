@@ -11,14 +11,20 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import cv2
 
 from .config import ANALYSIS_SAMPLE_FPS, CHUNK_DIR, CHUNK_DURATION_SECONDS
-from .cv_analyzer import compute_frame_metrics
+from .cv_analyzer import compute_frame_metrics, detect_player_alive_signals
 from .fight_tracker import (
     FIGHT_CONFIDENCE_THRESHOLD,
+    DeathRespawnTracker,
     EnemyHPBarTracker,
     KDATracker,
     compute_fight_confidence,
 )
-from .ocr_engine import read_top_right_kda, scan_banner_frame, scan_outcome_and_scoreboard
+from .ocr_engine import (
+    read_top_right_kda,
+    scan_banner_frame,
+    scan_death_overlay,
+    scan_outcome_and_scoreboard,
+)
 from .portrait_matcher import WanwanPortraitMatcher
 from .video_utils import plan_chunks, probe_video
 from .wanwan_knowledge import (
@@ -110,6 +116,71 @@ def find_suspected_ranges(
     return [(round(s, 2), round(e, 2)) for s, e in merged]
 
 
+DEATH_POST_BUFFER_SEC = 3.0
+RESPAWN_VALIDATION_WINDOW_SEC = 10.0
+
+
+def _detect_death_respawn_intervals(
+    ordered: List[Dict[str, Any]],
+) -> List[Tuple[float, Optional[float]]]:
+    """
+    Detect (t_death, t_respawn) pairs:
+    - When multi-signal death/respawn fields (`death_overlay_confirmed`, `respawn_countdown`,
+      `player_own_hp_bar_visible`, `player_hero_visible`, `recall_regen_active`) are present,
+      uses DeathRespawnTracker with consecutive-frame multi-signal respawn confirmation.
+    - Falls back to legacy `kda_death_inc` + `player_hp_pixels` / `player_respawn` for older cached samples.
+    """
+    has_multi_signal = any(
+        ("death_overlay_confirmed" in s)
+        or ("respawn_countdown" in s)
+        or ("player_own_hp_bar_visible" in s)
+        for s in ordered
+    )
+    if has_multi_signal:
+        tracker = DeathRespawnTracker(confirm_frames=2)
+        for s in ordered:
+            if s.get("resampled"):
+                continue
+            tracker.update(
+                float(s["t"]),
+                death_overlay_confirmed=bool(s.get("death_overlay_confirmed", False)),
+                respawn_countdown=s.get("respawn_countdown"),
+                kda_death_inc=bool(s.get("kda_death_inc", False)),
+                player_hero_visible=bool(s.get("player_hero_visible", False)),
+                player_own_hp_bar_visible=bool(s.get("player_own_hp_bar_visible", False)),
+                recall_regen_active=bool(s.get("recall_regen_active", False)),
+            )
+        return tracker.confirmed_intervals
+
+    death_times: List[float] = []
+    for s in ordered:
+        if s.get("kda_death_inc") or s.get("player_dead_event"):
+            td = float(s["t"])
+            if not death_times or (td - death_times[-1]) > 5.0:
+                death_times.append(td)
+
+    intervals: List[Tuple[float, Optional[float]]] = []
+    for td in death_times:
+        t_respawn: Optional[float] = None
+        saw_dead_hp = False
+        for s in ordered:
+            st = float(s["t"])
+            if st <= td:
+                continue
+            if s.get("player_respawn") and st >= td + DEATH_POST_BUFFER_SEC:
+                t_respawn = st
+                break
+            if "player_hp_pixels" in s:
+                hp = int(s.get("player_hp_pixels", 0))
+                if hp <= 50:
+                    saw_dead_hp = True
+                elif saw_dead_hp and hp >= 150 and st >= td + DEATH_POST_BUFFER_SEC:
+                    t_respawn = st
+                    break
+        intervals.append((td, t_respawn))
+    return intervals
+
+
 def extract_wanwan_fights_from_samples(
     samples: List[Dict[str, Any]],
     duration: float,
@@ -125,6 +196,7 @@ def extract_wanwan_fights_from_samples(
     - Include Turtle/Lord fights ONLY if Wanwan actively participates in the objective window.
     - Exclude roaming, ordinary creep/minion farming, and unrelated fights.
     - Enforce >= 5s before combat (extend earlier if approach activity) and >= 5s after combat & banner disappearance.
+    - Death handling: keep max 3s after player death; exclude respawn countdown unless a genuine fight starts within 10s of respawn.
     """
     if not samples or duration <= 0:
         return []
@@ -132,6 +204,7 @@ def extract_wanwan_fights_from_samples(
     ordered = sorted(samples, key=lambda x: float(x["t"]))
     pre_buf = max(PRE_COMBAT_BUFFER_SEC, float(pre_buffer))
     post_buf = max(POST_COMBAT_BUFFER_SEC, float(post_buffer))
+    death_intervals = _detect_death_respawn_intervals(ordered)
 
     raw_windows: List[Dict[str, Any]] = []
 
@@ -264,6 +337,12 @@ def extract_wanwan_fights_from_samples(
         if s.get("resampled"):
             continue
         t = float(s["t"])
+        # Ignore combat signals while player is dead / respawn countdown is visible
+        if s.get("player_dead") or s.get("death_overlay_confirmed") or (s.get("respawn_countdown") is not None):
+            if in_fight:
+                _emit_or_split_window(f_start, f_end, peak_score)
+                in_fight = False
+            continue
         if "fight_confidence" in s:
             score = float(s.get("fight_confidence", 0.0))
             is_active = score >= FIGHT_CONFIDENCE_THRESHOLD
@@ -330,6 +409,27 @@ def extract_wanwan_fights_from_samples(
 
         src_start = round(max(0.0, ext_start - pre_buf), 2)
         src_end = round(min(duration, max(c_end, b_end) + post_buf), 2)
+
+        # Death & respawn handling:
+        # 1) Exclude any stray combat window that occurs strictly during a dead respawn countdown
+        skip_dead = False
+        for t_death, t_respawn in death_intervals:
+            if t_respawn is not None and (t_death + DEATH_POST_BUFFER_SEC) < ext_start and c_end < t_respawn:
+                skip_dead = True
+                break
+        if skip_dead:
+            continue
+
+        # 2) If the player died during/at the end of this fight, keep AT MOST 3.0s after death
+        for t_death, _ in death_intervals:
+            if (ext_start - 1.0) <= t_death <= (max(c_end, b_end) + 2.0):
+                death_cap = round(min(duration, t_death + DEATH_POST_BUFFER_SEC), 2)
+                if src_end > death_cap:
+                    src_end = death_cap
+                c_end = min(c_end, t_death)
+                b_end = min(b_end, t_death)
+                break
+
         if src_end <= src_start:
             continue
 
@@ -368,6 +468,21 @@ def extract_wanwan_fights_from_samples(
             "entry_signature": _find_nearest_sample(ordered, src_start),
             "exit_signature": _find_nearest_sample(ordered, src_end),
         })
+
+    # 3) Respawn validation window (10s):
+    # If a genuine fight starts within 10.0s after respawn, include complete footage from the exact respawn moment.
+    # Otherwise, exclude respawn footage completely.
+    for _, t_respawn in death_intervals:
+        if t_respawn is None:
+            continue
+        next_fight = next(
+            (c for c in clips if t_respawn <= float(c["combat_start"]) <= (t_respawn + RESPAWN_VALIDATION_WINDOW_SEC)),
+            None,
+        )
+        if next_fight is not None:
+            new_start = round(max(0.0, min(float(next_fight["source_start"]), t_respawn)), 2)
+            next_fight["source_start"] = new_start
+            next_fight["entry_signature"] = _find_nearest_sample(ordered, new_start)
 
     return clips
 
@@ -412,6 +527,7 @@ def analyze_video_full(
     prev_cv_state: Optional[Dict[str, Any]] = None
     kda_tracker = KDATracker()
     hp_tracker = EnemyHPBarTracker()
+    death_tracker = DeathRespawnTracker()
     prev_kda: Optional[Tuple[int, int, int]] = None
     detected_outcome: Optional[str] = None
     scoreboard_detected = False
@@ -479,6 +595,26 @@ def analyze_video_full(
                     if kda_res["confirmed_kda"] is not None:
                         prev_kda = kda_res["confirmed_kda"]
 
+                    # Death overlay OCR + multi-signal alive/respawn check
+                    alive_sig = detect_player_alive_signals(frame)
+                    # Run death overlay OCR whenever player's own HP bar is absent or already DEAD (saves CPU when clearly alive)
+                    need_death_ocr = (not alive_sig["player_own_hp_bar_visible"]) or (death_tracker.state == "DEAD") or kda_res["death_confirmed"]
+                    death_ov = scan_death_overlay(frame, fast_mode=True) if need_death_ocr else {
+                        "death_replay_text": False,
+                        "respawn_countdown": None,
+                        "death_overlay_confirmed": False,
+                        "raw_text": "",
+                    }
+                    dr_res = death_tracker.update(
+                        t,
+                        death_overlay_confirmed=death_ov["death_overlay_confirmed"],
+                        respawn_countdown=death_ov["respawn_countdown"],
+                        kda_death_inc=kda_res["death_confirmed"],
+                        player_hero_visible=alive_sig["player_hero_visible"],
+                        player_own_hp_bar_visible=alive_sig["player_own_hp_bar_visible"],
+                        recall_regen_active=alive_sig["recall_regen_active"],
+                    )
+
                     # Combine all evidence into a single fight confidence score (0..1)
                     conf_res = compute_fight_confidence(
                         kda_kill=kda_res["kill_confirmed"],
@@ -493,6 +629,10 @@ def analyze_video_full(
                         skill_cooldown_changed=cv_m["skill_cooldown_changed"],
                         damage_indicator_active=cv_m["damage_indicator_active"],
                     )
+                    # Ignore combat signals during death countdown (after initial death frame)
+                    if dr_res["is_dead"] and not dr_res["death_confirmed"]:
+                        conf_res["confidence"] = 0.0
+                        conf_res["is_fight"] = False
 
                     # Check Victory/Defeat/Scoreboard only in the final 15% of the video (saves CPU)
                     if t >= duration * 0.85:
@@ -511,7 +651,15 @@ def analyze_video_full(
                         "enemy_hero_count": hp_tr["tracked_enemy_count"],
                         "enemy_hp_pixels": int(cv_m["total_enemy_hp_pixels"]),
                         "enemy_hp_dropped": hp_tr["enemy_hp_reduced"],
+                        "player_hp_pixels": int(cv_m["player_hp_pixels"]),
                         "player_hp_reduced": cv_m["player_hp_reduced"],
+                        "death_overlay_confirmed": death_ov["death_overlay_confirmed"],
+                        "respawn_countdown": death_ov["respawn_countdown"],
+                        "player_dead": dr_res["is_dead"],
+                        "player_respawn": dr_res["respawn_confirmed"],
+                        "player_hero_visible": alive_sig["player_hero_visible"],
+                        "player_own_hp_bar_visible": alive_sig["player_own_hp_bar_visible"],
+                        "recall_regen_active": alive_sig["recall_regen_active"],
                         "motion_score": cv_m["motion_score"],
                         "flash_score": cv_m["flash_score"],
                         "banner_active": ocr_res["banner_active"],
