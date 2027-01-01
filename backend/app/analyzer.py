@@ -144,6 +144,7 @@ def _detect_death_respawn_intervals(
             tracker.update(
                 float(s["t"]),
                 death_overlay_confirmed=bool(s.get("death_overlay_confirmed", False)),
+                death_replay_text=bool(s.get("death_replay_text", False)),
                 respawn_countdown=s.get("respawn_countdown"),
                 kda_death_inc=bool(s.get("kda_death_inc", False)),
                 player_hero_visible=bool(s.get("player_hero_visible", False)),
@@ -608,6 +609,7 @@ def analyze_video_full(
                     dr_res = death_tracker.update(
                         t,
                         death_overlay_confirmed=death_ov["death_overlay_confirmed"],
+                        death_replay_text=death_ov["death_replay_text"],
                         respawn_countdown=death_ov["respawn_countdown"],
                         kda_death_inc=kda_res["death_confirmed"],
                         player_hero_visible=alive_sig["player_hero_visible"],
@@ -653,6 +655,7 @@ def analyze_video_full(
                         "enemy_hp_dropped": hp_tr["enemy_hp_reduced"],
                         "player_hp_pixels": int(cv_m["player_hp_pixels"]),
                         "player_hp_reduced": cv_m["player_hp_reduced"],
+                        "death_replay_text": bool(death_ov["death_replay_text"]),
                         "death_overlay_confirmed": death_ov["death_overlay_confirmed"],
                         "respawn_countdown": death_ov["respawn_countdown"],
                         "player_dead": dr_res["is_dead"],

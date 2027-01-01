@@ -327,3 +327,46 @@ def test_8_temporal_countdown_validation_noisy_and_missing_sequences():
         assert rn["countdown_rejected"] is True
         assert rn["last_countdown"] == 19  # never overwritten by noisy outlier
 
+
+def test_9_death_replay_text_without_countdown_confirms_death_and_noise_rejected():
+    # 1. Death Replay text absent + countdown-like visual noise -> MUST stay ALIVE
+    tr = DeathRespawnTracker(confirm_frames=2)
+    r_noise = tr.update(
+        100.0,
+        death_overlay_confirmed=False,
+        death_replay_text=False,
+        respawn_countdown=19,
+        player_own_hp_bar_visible=False,
+    )
+    assert r_noise["is_dead"] is False
+    assert r_noise["death_confirmed"] is False
+
+    # 2. Death Replay text present + player's own HP bar VISIBLE (no countdown) -> MUST stay ALIVE
+    r_alive_hp = tr.update(
+        101.0,
+        death_overlay_confirmed=False,
+        death_replay_text=True,
+        respawn_countdown=None,
+        player_own_hp_bar_visible=True,
+    )
+    assert r_alive_hp["is_dead"] is False
+
+    # 3. Death Replay text present + player's own HP bar ABSENT + countdown missing -> CONFIRMS DEAD
+    r_dead = tr.update(
+        154.0,
+        death_overlay_confirmed=False,
+        death_replay_text=True,
+        respawn_countdown=None,
+        player_own_hp_bar_visible=False,
+    )
+    assert r_dead["is_dead"] is True
+    assert r_dead["death_confirmed"] is True
+
+    # 4. Death-to-respawn transition after 2 consecutive frames of all alive signals
+    tr.update(162.0, player_hero_visible=True, player_own_hp_bar_visible=True, recall_regen_active=True)
+    r_resp = tr.update(163.0, player_hero_visible=True, player_own_hp_bar_visible=True, recall_regen_active=True)
+    assert r_resp["is_dead"] is False
+    assert r_resp["respawn_confirmed"] is True
+    assert r_resp["respawn_timestamp"] == 162.0
+
+

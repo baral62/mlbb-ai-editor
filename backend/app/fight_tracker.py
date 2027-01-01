@@ -301,6 +301,7 @@ class DeathRespawnTracker:
         t: float,
         *,
         death_overlay_confirmed: bool = False,
+        death_replay_text: bool = False,
         respawn_countdown: Optional[int] = None,
         kda_death_inc: bool = False,
         player_hero_visible: bool = False,
@@ -313,7 +314,12 @@ class DeathRespawnTracker:
         countdown_rejected = False
 
         if self.state == "ALIVE":
-            if death_overlay_confirmed or kda_death_inc:
+            death_signal = (
+                death_overlay_confirmed
+                or (death_replay_text and not player_own_hp_bar_visible)
+                or kda_death_inc
+            )
+            if death_signal:
                 self.state = "DEAD"
                 self.death_timestamp = float(t)
                 self.last_countdown = respawn_countdown
@@ -324,7 +330,7 @@ class DeathRespawnTracker:
                 death_confirmed_now = True
         else:
             # Currently DEAD
-            if death_overlay_confirmed or (respawn_countdown is not None and respawn_countdown >= 1):
+            if death_overlay_confirmed or death_replay_text or (respawn_countdown is not None and respawn_countdown >= 1):
                 # Validate countdown temporally against elapsed time (±2s tolerance);
                 # never let a noisy OCR reading overwrite the last valid countdown.
                 if respawn_countdown is not None:

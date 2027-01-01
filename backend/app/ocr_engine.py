@@ -530,23 +530,24 @@ def scan_death_overlay(frame: np.ndarray, fast_mode: bool = False) -> Dict[str, 
         hsv_n = cv2.cvtColor(up_n, cv2.COLOR_BGR2HSV)
         raw_white_mask = ((hsv_n[:, :, 1] <= 110) & (hsv_n[:, :, 2] >= 150)).astype(np.uint8) * 255
 
-        # Filter out small white noise blobs/sparks while preserving valid digits at 2000x923 and 1536x707
-        min_digit_h = max(10, int(up_n.shape[0] * 0.25))
+        # Filter out tiny white noise blobs while preserving valid digits at 2000x923 and 1536x707
+        min_digit_h = max(8, int(up_n.shape[0] * 0.18))
         n_lbl, lbl_img, stats, _ = cv2.connectedComponentsWithStats(raw_white_mask, connectivity=8)
         white_num_mask = np.zeros_like(raw_white_mask)
         for lbl in range(1, n_lbl):
             bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
             area = int(stats[lbl, cv2.CC_STAT_AREA])
-            if bh >= min_digit_h and area >= 30:
+            if bh >= min_digit_h and area >= 16:
                 white_num_mask[lbl_img == lbl] = 255
 
+        # Primary: white-digit HSV mask; fallback: grayscale thr=185 (enabled in fast_mode too,
+        # since this block only runs when death_replay_text is already confirmed)
+        ng = cv2.cvtColor(up_n, cv2.COLOR_BGR2GRAY)
+        _, nth = cv2.threshold(ng, 185, 255, cv2.THRESH_BINARY_INV)
         candidates: List[np.ndarray] = [
-            cv2.copyMakeBorder(255 - white_num_mask, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+            cv2.copyMakeBorder(255 - white_num_mask, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255),
+            cv2.copyMakeBorder(nth, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255),
         ]
-        if not fast_mode:
-            ng = cv2.cvtColor(up_n, cv2.COLOR_BGR2GRAY)
-            _, nth = cv2.threshold(ng, 185, 255, cv2.THRESH_BINARY_INV)
-            candidates.append(cv2.copyMakeBorder(nth, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255))
 
         for th in candidates:
             for psm in (("7",) if fast_mode else ("7", "8")):

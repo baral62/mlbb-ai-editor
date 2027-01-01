@@ -152,6 +152,7 @@ def enrich_frame_signals(
         dr_res = death_tracker.update(
             t,
             death_overlay_confirmed=death_ov["death_overlay_confirmed"],
+            death_replay_text=death_ov["death_replay_text"],
             respawn_countdown=death_ov["respawn_countdown"],
             kda_death_inc=False,
             player_hero_visible=alive_sig["player_hero_visible"],
@@ -161,7 +162,10 @@ def enrich_frame_signals(
         player_dead = bool(dr_res["is_dead"])
         player_respawn = bool(dr_res["respawn_confirmed"])
     else:
-        player_dead = bool(death_ov["death_overlay_confirmed"])
+        player_dead = bool(
+            death_ov["death_overlay_confirmed"]
+            or (death_ov["death_replay_text"] and not alive_sig["player_own_hp_bar_visible"])
+        )
         player_respawn = False
 
     # Do NOT invent target_type: current CV only detects enemy hero HP bars;
@@ -178,6 +182,7 @@ def enrich_frame_signals(
         "enemy_hp_dropped": eh_dropped,
         "player_hp_pixels": int(cv_m["player_hp_pixels"]),
         "player_hp_reduced": bool(cv_m["player_hp_reduced"]),
+        "death_replay_text": bool(death_ov["death_replay_text"]),
         "death_overlay_confirmed": bool(death_ov["death_overlay_confirmed"]),
         "respawn_countdown": death_ov["respawn_countdown"],
         "player_dead": player_dead,
