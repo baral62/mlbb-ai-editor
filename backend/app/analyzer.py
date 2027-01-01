@@ -599,7 +599,11 @@ def analyze_video_full(
                     verified_banner = any(e.get("verified_visual") and not e.get("uncertain") for e in ocr_res["events"])
 
                     # Temporal per-hero HP bar tracking
-                    hp_tr = hp_tracker.update(cv_m["enemy_bars"], int(frame.shape[1]))
+                    hp_tr = hp_tracker.update(
+                        cv_m["enemy_bars"],
+                        int(frame.shape[1]),
+                        uncertain_bars=cv_m.get("uncertain_bars", []),
+                    )
 
                     # Robust top-right KDA tracking (every 2s, or every 1s during combat/banners, to stay fast on Termux)
                     do_kda = ocr_res["banner_active"] or hp_tr["tracked_enemy_count"] >= 1 or (int(round(t)) % 2 == 0)

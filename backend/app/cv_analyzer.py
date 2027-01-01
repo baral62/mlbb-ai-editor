@@ -138,14 +138,22 @@ def detect_enemy_hero_hp_bars(frame_bgr: np.ndarray) -> Dict[str, Any]:
             has_player_name = (0.03 <= name_white <= 0.72) and (name_std >= 28.0)
 
         # 3) Internal vertical 1000-HP tick segmentation inside the top half of the red bar
+        # Require >= 2 dark tick valleys separated by realistic block spacing (>= max(6, bw // 10) px)
         bar_patch = frame_bgr[abs_y : min(h, abs_y + bh), abs_x : min(w, abs_x + bw)]
         has_hp_ticks = False
         if bar_patch.size > 0 and bw >= 20:
             bar_v = cv2.cvtColor(bar_patch, cv2.COLOR_BGR2HSV)[:, :, 2]
             col_min = np.min(bar_v[: max(2, bh // 2), :], axis=0)
             is_dark_col = col_min < 95
-            tick_transitions = int(np.sum(is_dark_col[1:] & (~is_dark_col[:-1])))
-            has_hp_ticks = tick_transitions >= 2
+            tick_xs = np.flatnonzero(is_dark_col[1:] & (~is_dark_col[:-1])) + 1
+            min_tick_gap = max(6, bw // 10)
+            spaced_ticks = 0
+            last_tx = -min_tick_gap - 1
+            for tx in tick_xs:
+                if int(tx) - last_tx >= min_tick_gap:
+                    spaced_ticks += 1
+                    last_tx = int(tx)
+            has_hp_ticks = spaced_ticks >= 2
 
         # Require reliable centered badge PLUS either player-name evidence or HP-tick segmentation.
         # Bars without sufficient structural evidence go to uncertain_bars (never enemy_hero_count).
@@ -279,6 +287,7 @@ def compute_frame_metrics(
         "enemy_hero_count": hp_info["enemy_hero_count"],
         "total_enemy_hp_pixels": hp_info["total_enemy_hp_pixels"],
         "enemy_bars": hp_info["bars"],
+        "uncertain_bars": hp_info["uncertain_bars"],
         "wanwan_attack_active": wanwan_attack_active,
         "motion_score": round(motion_score, 4),
         "flash_score": round(flash_score, 4),

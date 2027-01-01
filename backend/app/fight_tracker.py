@@ -146,12 +146,15 @@ class EnemyHPBarTracker:
         self,
         bars: List[Tuple[int, int, int, int, int]],
         frame_w: int,
+        uncertain_bars: Optional[List[Tuple[int, int, int, int, int]]] = None,
     ) -> Dict[str, Any]:
         """
-        Update tracker with current frame's detected enemy hero bars: [(x, y, bw, bh, red_px)].
+        Update tracker with current frame's confirmed enemy hero bars: [(x, y, bw, bh, red_px)].
+        Optional `uncertain_bars` may bridge at most 1 consecutive occluded frame for an
+        already-confirmed hero track, but can NEVER start a new track or promote a 1-frame spike.
         Returns:
         - tracked_enemy_count: number of active tracked enemy heroes
-        - persistent_enemy_count: enemies seen for >= 2 consecutive frames
+        - persistent_enemy_count: enemies confirmed for >= 2 frames
         - enemy_hp_reduced: True if any tracked enemy hero's red HP pixels dropped significantly
         - max_hp_drop_ratio: largest relative HP drop observed this frame (0..1)
         """
@@ -192,6 +195,7 @@ class EnemyHPBarTracker:
                     "bh": bh,
                     "red_px": red_px,
                     "frames_seen": prev["frames_seen"] + 1,
+                    "bridged_frames": 0,
                 })
             else:
                 tid = self._next_id
@@ -204,7 +208,41 @@ class EnemyHPBarTracker:
                     "bh": bh,
                     "red_px": red_px,
                     "frames_seen": 1,
+                    "bridged_frames": 0,
                 })
+
+        # Safe 1-frame occlusion bridging: if an already-confirmed track was momentarily occluded
+        # into `uncertain_bars` at a nearby position, carry the track forward for at most 1 frame
+        # WITHOUT incrementing frames_seen (so 1-frame spikes can never become persistent).
+        if uncertain_bars:
+            used_unc: set[int] = set()
+            for idx, tr in enumerate(self._tracks):
+                if idx in used_prev or tr.get("bridged_frames", 0) >= 1:
+                    continue
+                best_u = -1
+                best_d = max_dist
+                for ui, (ux, uy, ubw, ubh, _) in enumerate(uncertain_bars):
+                    if ui in used_unc:
+                        continue
+                    ucx = ux + ubw / 2.0
+                    ucy = uy + ubh / 2.0
+                    d = math.hypot(ucx - tr["cx"], ucy - tr["cy"])
+                    if d <= best_d:
+                        best_d = d
+                        best_u = ui
+                if best_u >= 0:
+                    used_unc.add(best_u)
+                    ux, uy, ubw, ubh, ured = uncertain_bars[best_u]
+                    next_tracks.append({
+                        "id": tr["id"],
+                        "cx": ux + ubw / 2.0,
+                        "cy": uy + ubh / 2.0,
+                        "bw": ubw,
+                        "bh": ubh,
+                        "red_px": ured,
+                        "frames_seen": tr["frames_seen"],  # NOT incremented on uncertain bridge
+                        "bridged_frames": 1,
+                    })
 
         self._tracks = next_tracks
         persistent = sum(1 for t in self._tracks if t["frames_seen"] >= 2)

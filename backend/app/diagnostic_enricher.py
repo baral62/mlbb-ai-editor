@@ -126,7 +126,11 @@ def enrich_frame_signals(
     }
 
     if hp_tracker is not None:
-        hp_tr = hp_tracker.update(cv_m["enemy_bars"], int(frame.shape[1]))
+        hp_tr = hp_tracker.update(
+            cv_m["enemy_bars"],
+            int(frame.shape[1]),
+            uncertain_bars=cv_m.get("uncertain_bars", []),
+        )
         eh_count = int(hp_tr["tracked_enemy_count"])
         eh_dropped = bool(hp_tr["enemy_hp_reduced"])
     else:

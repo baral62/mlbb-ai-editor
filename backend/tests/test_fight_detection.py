@@ -326,3 +326,41 @@ def test_p0_structural_hero_vs_jungle_minion_and_occluded_badge():
     assert r_occ["uncertain_bar_count"] == 1, r_occ
 
 
+def test_470s_isolated_jungle_spike_rejected_and_adjacent_hero_occlusion_bridged():
+    # 1. 470s isolated 1-frame jungle spike (469s=0, 470s=1, 471s=0):
+    #    persistent_enemy_count stays 0, and fight extraction produces 0 clips.
+    tr = EnemyHPBarTracker()
+    assert tr.update([], frame_w=1920)["persistent_enemy_count"] == 0
+    r470 = tr.update([(900, 405, 105, 13, 1100)], frame_w=1920)
+    assert r470["tracked_enemy_count"] == 1
+    assert r470["persistent_enemy_count"] == 0
+    assert tr.update([], frame_w=1920)["tracked_enemy_count"] == 0
+
+    samples = [
+        {"t": float(t), "combat_intensity": 0.1, "fight_confidence": 0.78 if t == 470 else 0.05, "banner_active": False, "events": []}
+        for t in range(465, 476)
+    ]
+    assert extract_wanwan_fights_from_samples(samples, duration=500.0) == []
+
+    # 2. Uncertain bars alone can NEVER start a new track
+    tr2 = EnemyHPBarTracker()
+    ru = tr2.update([], frame_w=1920, uncertain_bars=[(600, 350, 110, 14, 1200)])
+    assert ru["tracked_enemy_count"] == 0
+    assert ru["persistent_enemy_count"] == 0
+
+    # 3. Genuine enemy hero detected on frame t, momentarily occluded (uncertain_bars) on t+1,
+    #    and confirmed again on t+2 -> stays continuous across adjacent frames
+    tr3 = EnemyHPBarTracker()
+    r1 = tr3.update([(615, 347, 108, 14, 1340)], frame_w=1920)
+    assert r1["tracked_enemy_count"] == 1 and r1["persistent_enemy_count"] == 0
+    # Frame t+1: occluded into uncertain_bars -> bridged for 1 frame, frames_seen NOT incremented
+    r2 = tr3.update([], frame_w=1920, uncertain_bars=[(625, 350, 108, 14, 1200)])
+    assert r2["tracked_enemy_count"] == 1 and r2["persistent_enemy_count"] == 0
+    # Frame t+2: confirmed again -> now persistent_enemy_count == 1
+    r3 = tr3.update([(635, 352, 108, 14, 950)], frame_w=1920)
+    assert r3["tracked_enemy_count"] == 1
+    assert r3["persistent_enemy_count"] == 1
+    assert r3["enemy_hp_reduced"] is True
+
+
+
