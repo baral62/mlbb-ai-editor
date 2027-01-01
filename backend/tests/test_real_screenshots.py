@@ -89,6 +89,36 @@ def test_real_victory_and_scoreboard_screens():
     assert read_top_right_kda(maniac_img) == (14, 2, 1)
 
 
+@pytest.mark.skipif(not HAS_SHOTS, reason="Real MLBB screenshots not present")
+def test_real_all_14_screenshots_kda_ocr():
+    expected = {
+        # Bright-background 0 vs 4 fix: must read (1, 0, 0), NOT (1, 4, 0)
+        "Screenshot_2026-12-31-11-08-23-546_com.google.android.apps.nbu.files.jpg": (1, 0, 0),
+        "Screenshot_2026-12-31-11-09-15-398_com.google.android.apps.nbu.files.jpg": (1, 1, 0),
+        "Screenshot_2026-12-31-11-09-25-457_com.google.android.apps.nbu.files.jpg": (2, 1, 0),
+        "Screenshot_2026-12-31-11-09-37-494_com.google.android.apps.nbu.files.jpg": (3, 1, 0),
+        "Screenshot_2026-12-31-11-09-56-562_com.google.android.apps.nbu.files.jpg": (4, 1, 0),
+        "Screenshot_2026-12-31-11-10-18-522_com.google.android.apps.nbu.files.jpg": (5, 1, 0),
+        "Screenshot_2026-12-31-11-10-33-296_com.google.android.apps.nbu.files.jpg": (6, 1, 0),
+        "Screenshot_2026-12-31-11-13-19-133_com.google.android.apps.nbu.files.jpg": (16, 4, 4),
+        # Partial KDA (missing assist digit): K and D preserved safely, A is None
+        "Screenshot_2026-12-31-11-13-44-176_com.google.android.apps.nbu.files.jpg": (17, 4, None),
+        "Screenshot_2026-12-31-11-14-07-389_com.google.android.apps.nbu.files.jpg": (18, 4, None),
+        "Screenshot_2026-12-31-11-14-28-178_com.google.android.apps.nbu.files.jpg": (20, 4, None),
+        # Victory and Scoreboard screens have no top-right gameplay KDA HUD
+        "Screenshot_2026-12-31-11-14-40-744_com.google.android.apps.nbu.files.jpg": None,
+        "Screenshot_2026-12-31-11-14-53-029_com.google.android.apps.nbu.files.jpg": None,
+        # Two-digit K=14 must not be eroded to 1 by thr=175
+        "Screenshot_2026-12-31-11-19-07-212_com.google.android.apps.nbu.files.jpg": (14, 2, 1),
+    }
+    assert len(expected) == 14
+    for name, exp in expected.items():
+        img = cv2.imread(str(SHOT_DIR / name))
+        assert img is not None, name
+        got = read_top_right_kda(img)
+        assert got == exp, f"{name}: expected {exp}, got {got}"
+
+
 @pytest.mark.skipif(not HAS_SHOTS, reason="Real MLBB screenshots or local Wanwan reference not present")
 def test_real_small_assist_portrait_validation():
     from app.ocr_engine import verify_banner_ownership

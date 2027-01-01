@@ -35,7 +35,7 @@ class KDATracker:
 
     def update(
         self,
-        reading: Optional[Tuple[int, int, int]],
+        reading: Optional[Tuple[Optional[int], Optional[int], Optional[int]]],
         corroborated_by_banner: bool = False,
     ) -> Dict[str, Any]:
         out = {
@@ -48,32 +48,46 @@ class KDATracker:
         if reading is None:
             return out
 
-        k, d, a = reading
-        if not (0 <= k <= 60 and 0 <= d <= 40 and 0 <= a <= 60):
+        rk, rd, ra = reading
+        # Require at least 2 readable digits for any KDA reading
+        if sum(1 for v in (rk, rd, ra) if v is not None) < 2:
+            out["ocr_rejected"] = True
+            return out
+        # Validate any non-null digits
+        if (rk is not None and not (0 <= rk <= 60)) or (rd is not None and not (0 <= rd <= 40)) or (ra is not None and not (0 <= ra <= 60)):
             out["ocr_rejected"] = True
             return out
 
-        # Initialize baseline once we see 2 consistent readings (or first valid reading if 0/0/0)
+        # Baseline initialization requires all 3 digits to be present (never initialize from partial reading)
         if self.confirmed is None:
-            if reading == (0, 0, 0) or corroborated_by_banner:
-                self.confirmed = reading
+            if rk is None or rd is None or ra is None:
+                return out
+            full_reading = (rk, rd, ra)
+            if full_reading == (0, 0, 0) or corroborated_by_banner:
+                self.confirmed = full_reading
                 self._pending = None
                 self._pending_count = 0
                 out["confirmed_kda"] = self.confirmed
                 return out
-            if self._pending == reading:
+            if self._pending == full_reading:
                 self._pending_count += 1
                 if self._pending_count >= 2:
-                    self.confirmed = reading
+                    self.confirmed = full_reading
                     self._pending = None
                     self._pending_count = 0
                     out["confirmed_kda"] = self.confirmed
             else:
-                self._pending = reading
+                self._pending = full_reading
                 self._pending_count = 1
             return out
 
         ck, cd, ca = self.confirmed
+        # Carry forward previously confirmed digit ONLY when a slot is None (never increments a None slot)
+        k = ck if rk is None else rk
+        d = cd if rd is None else rd
+        a = ca if ra is None else ra
+        resolved = (k, d, a)
+
         dk, dd, da = k - ck, d - cd, a - ca
 
         # Reject impossible OCR glitches (decreases or huge single-frame jumps)
@@ -90,26 +104,26 @@ class KDATracker:
         # Confirm change immediately if corroborated by visual banner, else require 2 consecutive frames
         if corroborated_by_banner:
             confirm_now = True
-        elif self._pending == reading:
+        elif self._pending == resolved:
             self._pending_count += 1
             confirm_now = self._pending_count >= 2
         else:
-            self._pending = reading
+            self._pending = resolved
             self._pending_count = 1
             confirm_now = False
 
         if confirm_now:
-            self.confirmed = reading
+            self.confirmed = resolved
             self._pending = None
             self._pending_count = 0
             out["confirmed_kda"] = self.confirmed
-            if dk > 0:
+            if dk > 0 and rk is not None:
                 out["kill_confirmed"] = True
                 self.total_kill_changes += dk
-            if dd > 0:
+            if dd > 0 and rd is not None:
                 out["death_confirmed"] = True
                 self.total_death_changes += dd
-            if da > 0:
+            if da > 0 and ra is not None:
                 out["assist_confirmed"] = True
                 self.total_assist_changes += da
 

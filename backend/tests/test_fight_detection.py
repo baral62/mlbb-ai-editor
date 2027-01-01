@@ -59,6 +59,62 @@ def test_kda_tracker_kill_assist_death_dedup_and_ocr_glitch_resilience():
     assert tr.total_death_changes == 1
 
 
+def test_kda_tracker_partial_readings_and_no_false_increments():
+    tr = KDATracker()
+    # Baseline must NEVER initialize from a partial reading (missing assist digit)
+    r_init = tr.update((16, 4, None))
+    assert r_init["confirmed_kda"] is None
+    assert r_init["kill_confirmed"] is False
+    assert r_init["assist_confirmed"] is False
+    assert r_init["death_confirmed"] is False
+
+    # Initialize baseline with 2 consecutive full readings (16, 4, 4)
+    assert tr.update((16, 4, 4))["confirmed_kda"] is None
+    r0 = tr.update((16, 4, 4))
+    assert r0["confirmed_kda"] == (16, 4, 4)
+
+    # Partial reading with missing assist digit (17, 4, None):
+    # First frame is pending (requires 2 consecutive frames or banner confirmation)
+    p1 = tr.update((17, 4, None))
+    assert p1["kill_confirmed"] is False
+    assert p1["assist_confirmed"] is False
+    assert p1["death_confirmed"] is False
+
+    # Second consecutive partial reading (17, 4, None):
+    # Confirms kill increment (16 -> 17), carries forward A=4, NEVER triggers assist increment
+    p2 = tr.update((17, 4, None))
+    assert p2["kill_confirmed"] is True
+    assert p2["assist_confirmed"] is False
+    assert p2["death_confirmed"] is False
+    assert p2["confirmed_kda"] == (17, 4, 4)
+
+    # Subsequent identical partial reading does not double-count
+    p3 = tr.update((17, 4, None))
+    assert p3["kill_confirmed"] is False
+    assert p3["confirmed_kda"] == (17, 4, 4)
+
+    # Partial reading with missing kill digit (None, 4, 5) + banner corroboration:
+    # Confirms assist (4 -> 5), carries forward K=17, NEVER triggers kill increment
+    p4 = tr.update((None, 4, 5), corroborated_by_banner=True)
+    assert p4["assist_confirmed"] is True
+    assert p4["kill_confirmed"] is False
+    assert p4["death_confirmed"] is False
+    assert p4["confirmed_kda"] == (17, 4, 5)
+
+    # Partial reading with fewer than 2 readable digits is rejected safely
+    p5 = tr.update((18, None, None))
+    assert p5["ocr_rejected"] is True
+    assert p5["kill_confirmed"] is False
+    assert p5["confirmed_kda"] == (17, 4, 5)
+
+    # Single-frame glitch on K (19, 4, None) followed by normal (17, 4, None) -> no false increment
+    assert tr.update((19, 4, None))["kill_confirmed"] is False
+    assert tr.update((17, 4, None))["kill_confirmed"] is False
+    assert tr.total_kill_changes == 1
+    assert tr.total_assist_changes == 1
+    assert tr.total_death_changes == 0
+
+
 def test_enemy_hp_bar_tracker_moving_enemy_and_hp_reduction():
     tracker = EnemyHPBarTracker()
     # Frame 1: enemy hero at x=600, y=400, red_px=1400

@@ -141,27 +141,52 @@ def _read_digit_slot(crop: np.ndarray, thr: int = 145) -> Optional[int]:
     return None
 
 
-def read_top_right_kda(frame: np.ndarray) -> Optional[Tuple[int, int, int]]:
+def read_top_right_kda(frame: np.ndarray) -> Optional[Tuple[Optional[int], Optional[int], Optional[int]]]:
     """
     Read Wanwan's top-right KDA counter (Kills / Deaths / Assists) by cropping 3
     separate digit sub-slots that exclude the sword, skull, and assist icons.
-    Returns (K, D, A) or None if unreadable.
+    Uses adaptive threshold fallback (175 before 145) to avoid bright-background misreads.
+    Returns (K, D, A) where an unreadable slot may be None (if at least 2 slots are readable),
+    or None if fewer than 2 digits are readable.
     """
     h, w = frame.shape[:2]
     y0, y1 = int(h * 0.022), int(h * 0.062)
-    # Digit-only sub-slots (skipping sword/skull/assist icons on the left of each number)
+    # Preserved accurate digit-only sub-slots (skipping sword/skull/assist icons)
     slots = ((0.754, 0.773), (0.793, 0.809), (0.827, 0.843))
-    vals: List[int] = []
-    for x0, x1 in slots:
+    limits = (60, 40, 60)
+    vals: List[Optional[int]] = []
+    for (x0, x1), max_v in zip(slots, limits):
         crop = frame[y0:y1, int(w * x0) : int(w * x1)]
-        v = _read_digit_slot(crop, thr=145)
-        if v is None:
-            return None
-        vals.append(v)
-    k, d, a = vals[0], vals[1], vals[2]
-    if 0 <= k <= 60 and 0 <= d <= 40 and 0 <= a <= 60:
-        return (k, d, a)
-    return None
+        v175 = _read_digit_slot(crop, thr=175)
+        if v175 is not None and not (0 <= v175 <= max_v):
+            v175 = None
+        v145 = _read_digit_slot(crop, thr=145)
+        if v145 is not None and not (0 <= v145 <= max_v):
+            v145 = None
+
+        val: Optional[int] = None
+        if v175 is not None and v145 is not None:
+            if v175 == v145:
+                val = v175
+            elif v145 >= 10 and v175 < 10 and str(v145).startswith(str(v175)):
+                # Higher threshold eroded the second digit of a 2-digit number (e.g. 14->1, 18->1)
+                val = v145
+            elif v175 == 0 and v145 < 10:
+                # Bright background bled into '0' at lower threshold (e.g. 0 misread as 4)
+                val = 0
+            else:
+                # Ambiguous disagreement between thresholds: reject rather than guess
+                val = None
+        elif v175 is not None:
+            val = v175
+        elif v145 is not None:
+            val = v145
+        vals.append(val)
+
+    readable_count = sum(1 for v in vals if v is not None)
+    if readable_count < 2:
+        return None
+    return (vals[0], vals[1], vals[2])
 
 
 def scan_outcome_and_scoreboard(frame: np.ndarray) -> Dict[str, Any]:
